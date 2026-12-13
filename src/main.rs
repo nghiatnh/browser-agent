@@ -12,7 +12,7 @@ use std::io::Write;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
-    let _ = dotenvy::dotenv();
+    load_env();
 
     let cli = Cli::parse();
     let log_target = cli.log_file.clone();
@@ -43,8 +43,21 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run(cli: Cli) -> Result<String> {
-    let config = Config::from_cli(cli)?;
+/// Config discovery: process env first, then `./.env` (searching upwards),
+/// then `~/.config/browser-agent/.env`. That keeps the CLI usable from any
+/// working directory without exporting keys by hand.
+fn load_env() {
+    let _ = dotenvy::dotenv();
+    if std::env::var_os("DEEPSEEK_API_KEY").is_none() {
+        if let Some(home) = std::env::var_os("HOME") {
+            let path = std::path::PathBuf::from(home)
+                .join(".config/browser-agent/.env");
+            let _ = dotenvy::from_path(&path);
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<String> {    let config = Config::from_cli(cli)?;
     let budget = config.timeout;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

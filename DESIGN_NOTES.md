@@ -103,13 +103,53 @@ Vì vậy `VISION_*` mặc định fallback về `DEEPSEEK_*`; đổi sang provi
 | Failure path | `--max-steps 1`, key sai | exit **2**, stdout **0 byte**, lý do ở stderr |
 | Log file | `--log-file /tmp/ba.log` | stdout = câu trả lời, stderr 0 byte, log 11 dòng |
 | Release build | `cargo build --release` | OK, ~4 phút (chủ yếu là chromiumoxide_cdp) |
+| Run từ cwd bất kỳ | AC2 chạy trong `/tmp/opencode` | Tìm được config nhờ fallback `~/.config/browser-agent/.env`; 4.9s, exit 0 |
+| Task nhiều bước | HN: mở comments bài top 1, đếm comment | 3 bước, 7.3s, trả đúng "118 comments" |
+| Task khó (Google Flights) | `--max-steps 12` "giá vé rẻ nhất SGN→HAN ngày mai" | Điền đúng SGN→HAN, mở date picker, chọn 14/12, nhưng kẹt ở nút **Search bên trong dialog** → hết 12 bước, exit 2, stdout rỗng. Xem §5.4 |
+| Fail + screenshot | `--max-steps 1` | exit 2, stdout 0 byte, `error_shots/err_*.jpg` 1280×800 76KB lấy từ screencast buffer, DOM cuối được dump vào log |
+| Shutdown sạch | smoke example | Chrome tự dọn `SingletonLock` sau `--timeout` chờ exit 5s (không còn lock mồ côi) |
+| Clippy | `cargo clippy --all-targets` | 0 warning |
 
-## 5. Hạn chế đã biết
+## 5. Thử trên app thật: `talk2data.bioturing.com`
+
+### 5.1 Task đọc dữ liệu (guest mode) — PASS
+
+```
+--prompt "Vào https://talk2data.bioturing.com, tìm study GSE153075, mở chi tiết, cho biết tên, số samples, số cells, năm công bố"
+```
+→ exit 0, **4 bước, 11.4s**, trả đúng: tên đầy đủ, 2 samples, 5.3k cells, 2021.
+Agent tự đóng popup "What's new?", cuộn danh sách, đọc đúng hàng bảng. Profile persistent giữ `localStorage` nên các lần sau không gặp lại popup.
+
+### 5.2 Đăng nhập — FAIL vì server từ chối, không phải vì automation
+
+Kết quả agent: mở được dialog, điền đúng email + mật khẩu, submit nhiều cách (click, Enter, gõ lại, click toạ độ) nhưng UI không đổi và **không hiện lỗi**.
+
+Chẩn đoán bằng `examples/login_probe.rs` (CDP thật + network tap):
+
+```
+[probe] input values after typing: [... {"type":"text","value":"nghia@bioturing.com"},
+                                       {"type":"password","value":"<password>"}]
+[probe]   200 POST https://talk2data.bioturing.com/api/v1/user/login
+[probe] auth body: {"message":"Login was unsuccessful","status":5}
+[probe] cookies: chỉ _ga, t2d-version-id — KHÔNG có session cookie
+```
+
+Kết luận:
+- Automation đúng: giá trị vào đúng field (React nhận), request được gửi, không có lỗi nhập liệu.
+- Server trả **HTTP 200** nhưng body `status: 5, "Login was unsuccessful"` ⇒ tài khoản/mật khẩu không được chấp nhận cho app này (có thể cần mật khẩu khác, hoặc tài khoản chưa được cấp quyền talk2data).
+- **Bug UX của app**: lỗi đăng nhập bị nuốt, không hiển thị message, không có phản hồi trực quan. Đây là lý do agent (và người dùng) không thể biết nguyên nhân.
+- Ảnh trạng thái: `/tmp/opencode/t2d_shots/login_state.jpg` (form đúng, dialog vẫn mở, không có thông báo lỗi).
+
+Không thử thêm mật khẩu khác: một lần thử với thông tin được cung cấp là đủ, tránh hành vi dò mật khẩu.
+
+## 6. Hạn chế đã biết
 
 1. **Một tab**. Không switch tab, không iframe/shadow-DOM (som.js chỉ quét light DOM của top document).
 2. **HTML tĩnh thuần** (không có phần tử tương tác) thì DOM block rỗng; agent phải dùng `read_text` — prompt đã nhắc.
 3. **Error screenshot** lấy từ buffer chỉ khi vision bật; khi `--enable-vision false` sẽ fallback 1 lần `Page.captureScreenshot` (có log rõ ràng).
 4. **Site chống bot mạnh** (Google Flights, captcha) có thể vẫn chặn; profile persistent + `navigator.webdriver=false` chỉ giảm chứ không xoá.
+
+   Đo thực tế (14/12/2026): agent vào được Google Flights, tự chọn SGN→HAN, mở date picker, chọn đúng ngày, nhưng nút **Search nằm trong dialog** (không nằm trong danh sách phần tử tương tác ở các lần observe sau, do dialog render lại) nên agent thử `click_coords` / `Escape` / `scroll` mà không bấm được. Đây là giới hạn của việc chỉ nhìn DOM + mô tả vision, không phải lỗi hạ tầng. Hướng cải thiện nếu cần: (a) cho `som.js` quét cả node trong `<dialog>`/`[role="dialog"]` với ưu tiên riêng, (b) thêm action `click_text` (tìm theo accessible name), (c) tăng `--max-steps`.
 5. **`chromiumoxide` 0.9.1 vs Chrome 158**: event mới có thể chỉ log warning; nếu một ngày Chrome đổi schema của command đang dùng (Page/Input/Runtime) thì cần nâng crate.
 6. **`--headless false`** cần `$DISPLAY`; máy không có màn hình phải dùng headless.
 7. Vision timeline là **mô tả**, không phải nguồn số liệu; mọi con số phải qua `read_text` (prompt quy định rõ).

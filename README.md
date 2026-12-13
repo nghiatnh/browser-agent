@@ -85,7 +85,7 @@ Batch được thực thi tuần tự; sau mỗi action làm đổi trang, agent
 - Throttle 400ms/frame, pixel-diff 32x32 grayscale (>3% MAD) trước khi gọi API.
 - Tối đa 3 request vision đồng thời; hết slot thì drop frame (không xếp hàng vô hạn).
 - Ảnh gửi vision được downscale ≤640px, q55.
-- DOM prune: tối đa 180 phần tử tương tác, text ≤80 ký tự/phần tử.
+- DOM prune: tối đa 180 phần tử tương tác, text ≤80 ký tự/phần tử; trước khi cắt, phần tử được **ưu tiên**: trong dialog/modal đang mở → trong viewport → theo loại (input/button/select trước link). Nhờ vậy nút "Search" trong date picker của Google Flights không bị 60 ô lịch đẩy ra khỏi danh sách.
 
 ## Test
 
@@ -95,6 +95,14 @@ BROWSER_AGENT_E2E=1 cargo test # thêm e2e trên Chrome headless với fixture H
 ```
 
 Fixture e2e phủ: `som.js`, click chuột thật, `type` (kể cả fallback native setter cho controlled input), `<select>`, click phần tử nằm ngoài viewport (auto scroll-into-view), `read_text`.
+
+Chẩn đoán tay (không cần LLM):
+
+```bash
+cargo run --release --example smoke -- tests/fixtures/form.html   # kiểm tra lớp CDP
+cargo run --release --example vision_probe -- https://example.com # kiểm tra screencast/vision
+cargo run --release --example login_probe -- <url> <email> <password>  # chẩn đoán form login + network tap
+```
 
 ## Ghi chú thiết kế
 

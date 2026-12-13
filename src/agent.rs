@@ -50,7 +50,7 @@ Operating rules:
 1. BATCH AGGRESSIVELY. Fill several fields and submit in ONE actions array instead of one action per turn. Put actions that may navigate (submit, link, Enter) LAST in the batch.
 2. Only use element_id values that appear in the current DOM block. Never invent ids.
 3. Elements marked offscreen are below/above the fold: clicking them auto-scrolls, so prefer that over blind scrolling.
-4. If VISION TIMELINE mentions a cookie banner, modal, consent wall, captcha or error toast, clear it first.
+4. If VISION TIMELINE mentions a cookie banner, modal, consent wall, captcha or error toast, clear it first. When the DOM block says `DIALOG: ... OPEN`, interact with `[dialog]` elements only (the modal is on top); press_key Escape dismisses most modals.
 5. Use read_text when the answer needs exact text or numbers (prices, titles, dates, times). Use VISION for layout/state, DOM for targeting.
 6. If an action failed, do not repeat it unchanged: pick a different element, scroll, read the page, or dismiss the obstruction.
 7. FINISH AS SOON AS YOU HAVE THE ANSWER. final_answer must be plain text, in the language of TASK, with the concrete values you actually read and the source URL. No markdown, no preamble, no guesses.
@@ -227,6 +227,14 @@ impl Agent {
             history.push(format!("step {step} results: {}", step_results.join(" ; ")));
         }
 
+        let reason = format!("max steps ({}) exhausted", self.cfg.max_steps);
+        if let Ok(path) = self.browser.save_error_screenshot(&reason).await {
+            warn!(path = %path.display(), "saved screenshot of the final state");
+        }
+        warn!(
+            "last observed DOM:\n{}",
+            truncate(&self.browser.snapshot().render(), 4000)
+        );
         bail!(
             "max steps ({}) exhausted without a final answer; last history: {}",
             self.cfg.max_steps,

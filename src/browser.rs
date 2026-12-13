@@ -53,6 +53,8 @@ pub struct ElementInfo {
     #[serde(default)]
     pub onscreen: bool,
     #[serde(default)]
+    pub in_dialog: bool,
+    #[serde(default)]
     pub w: f64,
     #[serde(default)]
     pub h: f64,
@@ -78,6 +80,8 @@ pub struct DomSnapshot {
     #[serde(default)]
     pub viewport_h: f64,
     #[serde(default)]
+    pub dialog_open: bool,
+    #[serde(default)]
     pub count: usize,
     #[serde(default)]
     pub elements: Vec<ElementInfo>,
@@ -92,14 +96,17 @@ impl DomSnapshot {
     pub fn render(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "URL: {}\nTITLE: {}\nSCROLL: y={:.0} of {:.0} (viewport {:.0}px)\nDOM ({} interactive elements):\n",
+            "URL: {}\nTITLE: {}\nSCROLL: y={:.0} of {:.0} (viewport {:.0}px)\n",
             self.url,
             truncate(&self.title, 120),
             self.scroll_y,
             self.doc_h,
-            self.viewport_h,
-            self.elements.len()
+            self.viewport_h
         ));
+        if self.dialog_open {
+            out.push_str("DIALOG: a modal/dialog is OPEN; elements marked [dialog] are inside it\n");
+        }
+        out.push_str(&format!("DOM ({} interactive elements):\n", self.elements.len()));
         if self.elements.is_empty() {
             out.push_str("(none - the page may still be loading, or it only has non-interactive content; use read_text)\n");
         }
@@ -138,10 +145,11 @@ impl DomSnapshot {
                 ));
             }
             out.push_str(&format!(
-                " at ({:.0},{:.0}){}",
+                " at ({:.0},{:.0}){}{}",
                 e.x,
                 e.y,
-                if e.onscreen { "" } else { " offscreen" }
+                if e.onscreen { "" } else { " offscreen" },
+                if e.in_dialog { " [dialog]" } else { "" }
             ));
             out.push('\n');
         }
@@ -229,7 +237,7 @@ impl BrowserSession {
         let mut handler = handler;
         let handler_task = tokio::spawn(async move {
             while handler.next().await.is_some() {}
-            warn!("CDP handler stream ended");
+            debug!("CDP handler stream ended");
         });
 
         let page = browser.new_page("about:blank").await?;
@@ -316,6 +324,11 @@ impl BrowserSession {
 
     pub fn snapshot(&self) -> &DomSnapshot {
         &self.snapshot
+    }
+
+    /// Raw page handle, for diagnostics/probes (the agent itself never uses it).
+    pub fn page(&self) -> &Page {
+        &self.page
     }
 
     /// True once at least one screencast frame has reached the watch channel.
@@ -660,6 +673,9 @@ impl BrowserSession {
             if let Err(err) = browser.close().await {
                 debug!("closing browser failed: {err:#}");
             }
+            // Let Chrome finish its own shutdown so it removes the profile
+            // SingletonLock by itself; drop kills the child if it lingers.
+            let _ = tokio::time::timeout(Duration::from_secs(5), browser.wait()).await;
         }
         for task in self.tasks.drain(..) {
             task.abort();
