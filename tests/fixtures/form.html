@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Fixture Form</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; }
+    label { display: block; margin: 12px 0; }
+    input, select, button { font-size: 16px; padding: 6px; }
+    #cookie { position: fixed; inset: auto 0 0 0; background: #1f2937; color: #fff; padding: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Signup fixture</h1>
+  <form id="f">
+    <label>First name <input id="first" placeholder="First name" /></label>
+    <label>Last name <input id="last" placeholder="Last name" /></label>
+    <label>Country
+      <select id="country">
+        <option value="vn">Vietnam</option>
+        <option value="jp">Japan</option>
+        <option value="de">Germany</option>
+      </select>
+    </label>
+    <button id="submit" type="submit">Submit</button>
+  </form>
+  <p id="result"></p>
+
+  <div id="cookie">
+    This site uses cookies.
+    <button id="accept" onclick="document.getElementById('cookie').remove()">Accept</button>
+  </div>
+
+  <script>
+    document.getElementById('f').addEventListener('submit', function (event) {
+      event.preventDefault();
+      var first = document.getElementById('first').value;
+      var last = document.getElementById('last').value;
+      var select = document.getElementById('country');
+      var country = select.selectedOptions[0].textContent;
+      document.getElementById('result').textContent =
+        'Hello ' + first + ' ' + last + ' from ' + country;
+    });
+  </script>
+</body>
+</html>

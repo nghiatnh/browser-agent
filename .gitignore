@@ -1,0 +1,5 @@
+/target
+.env
+error_shots/
+*.log
+*.jpg
