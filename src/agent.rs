@@ -28,12 +28,21 @@ pub struct Outcome {
 
 impl Outcome {
     /// Map one daemon reply for `action` onto what the loop needs to know.
+    /// Which actions invalidate the cached tree when they succeed.
+    pub(crate) fn flags(action: &str) -> (bool, bool) {
+        (
+            matches!(action, "navigate" | "back" | "reload"),
+            matches!(action, "tab_new" | "tab_switch" | "tab_close"),
+        )
+    }
+
     pub fn from_reply(action: &str, reply: crate::daemon::DaemonReply) -> Self {
         if reply.success {
+            let (url_changed, tab_changed) = Self::flags(action);
             return Self {
                 detail: format!("{action} ok"),
-                url_changed: matches!(action, "navigate" | "back" | "reload"),
-                tab_changed: matches!(action, "tab_new" | "tab_switch" | "tab_close"),
+                url_changed,
+                tab_changed,
                 failed: false,
             };
         }

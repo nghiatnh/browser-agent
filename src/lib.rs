@@ -9,3 +9,5 @@ pub mod prompt;
 
 #[cfg(test)]
 pub mod testutil;
+pub mod eyes;
+pub mod browser;
