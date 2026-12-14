@@ -64,17 +64,16 @@ fn config(work: &Path, env: &EnvMap) -> Config {
     }
 }
 
-/// `None` means "skip this test": no flag, or no binary to talk to.
+/// Refuses to skip silently: `--ignored` without the flag would otherwise look
+/// like a green run while testing nothing.
 async fn driver() -> Option<(tempfile::TempDir, BrowserDriver)> {
     if !enabled() {
-        eprintln!("skipped: set BROWSER_AGENT_E2E=1 to run against a real daemon");
-        return None;
+        panic!("BROWSER_AGENT_E2E=1 is required: e2e tests must not pass without running");
     }
     let work = tempfile::tempdir().unwrap();
     let cfg = config(work.path(), &effective_env());
     if !cfg.browser_bin.is_file() {
-        eprintln!("skipped: {} is missing; run ./install.sh", cfg.browser_bin.display());
-        return None;
+        panic!("{} is missing; run ./install.sh first", cfg.browser_bin.display());
     }
     let driver = BrowserDriver::connect_in(work.path(), &cfg)
         .await
@@ -234,6 +233,40 @@ async fn a_popup_click_shows_up_as_a_second_tab() {
 
 #[tokio::test]
 #[ignore = "needs BROWSER_AGENT_E2E=1 and a real agent-browser binary"]
+async fn a_click_that_navigates_reports_the_url_change() {
+    let Some((_work, mut driver)) = driver().await else {
+        return;
+    };
+    driver
+        .act(&Action::Navigate {
+            url: fixture("link.html"),
+        })
+        .await
+        .unwrap();
+    let observation = driver.observe(true).await.unwrap();
+    let go = find_ref(&observation, "go to the popup page");
+    let outcome = driver
+        .act(&Action::Click {
+            element: format!("@{go}"),
+        })
+        .await
+        .unwrap();
+    assert!(!outcome.failed, "{}", outcome.detail);
+    assert!(
+        outcome.url_changed,
+        "a plain link click navigates: the batch must stop and refetch: {}",
+        outcome.detail
+    );
+    let observation = driver.observe(true).await.unwrap();
+    assert!(
+        observation.url.ends_with("popup.html"),
+        "expected the popup page, got {}",
+        observation.url
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs BROWSER_AGENT_E2E=1 and a real agent-browser binary"]
 async fn look_answers_from_a_screenshot_and_keeps_no_image() {
     let Some((work, mut driver)) = driver().await else {
         return;
@@ -253,32 +286,41 @@ async fn look_answers_from_a_screenshot_and_keeps_no_image() {
         .await
         .unwrap();
 
-    match driver.look("what is the heading on this page?").await {
-        Ok(answer) => {
-            assert!(!answer.trim().is_empty(), "look must return text");
-            let eyes_dir = work.path().join("shots");
-            let leftovers: Vec<_> = std::fs::read_dir(&eyes_dir)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .map(|entry| entry.path())
-                        .filter(|path| {
-                            path.file_name()
-                                .map(|name| name.to_string_lossy().starts_with("look-"))
-                                .unwrap_or(false)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            assert!(
-                leftovers.is_empty(),
-                "the screenshot must not survive the look: {leftovers:?}"
-            );
-        }
-        Err(err) => {
-            // No vision model wired in this environment: the run must still work
-            // without look, so a failure here is not a browser failure.
-            eprintln!("look skipped (no usable eyes model): {err:#}");
-        }
-    }
+    let eyes_dir = driver
+        .eyes()
+        .map(|eyes| eyes.dir().to_path_buf())
+        .expect("look must be enabled for this test");
+    let leftover_shots = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().starts_with("look-"))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let answer = driver
+        .look("what is the heading on this page?")
+        .await
+        .unwrap_or_else(|err| panic!("look failed with the configured eyes model: {err:#}"));
+    assert!(!answer.trim().is_empty(), "look must return text");
+    assert!(
+        leftover_shots(&eyes_dir).is_empty(),
+        "the screenshot must not survive the look: {:?}",
+        leftover_shots(&eyes_dir)
+    );
+    // A second look in the same step is refused, so one step cannot burn the
+    // whole budget on one page.
+    assert!(
+        driver.look("again?").await.is_err(),
+        "look must be limited to one per step"
+    );
+    let _ = work;
 }

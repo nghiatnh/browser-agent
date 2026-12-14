@@ -4,8 +4,8 @@
 use crate::observation::Observation;
 
 /// Rules the brain gets once, up front.
-pub fn system_prompt() -> &'static str {
-    r#"You are a browser agent driving one Chrome tab. You work in steps: each step you get
+pub fn system_prompt(look_enabled: bool) -> String {
+    let mut prompt = r#"You are a browser agent driving one Chrome tab. You work in steps: each step you get
 the page as it is now, and you answer with the actions to run next.
 
 Reply with exactly one JSON object, no prose and no code fence:
@@ -25,24 +25,37 @@ Actions, one object each:
 - {"action":"read"} or {"action":"read","selector":"main"}   text of the page or of one element
 - {"action":"eval","script":"document.title"}   read-only script, use it when the DOM is not enough
 - {"action":"tab_new","url":"https://..."}, {"action":"tab_list"}, {"action":"tab_switch","tab_id":"t2"}, {"action":"tab_close","tab_id":"t2"}
-- {"action":"look","question":"what does the banner say?"}   a screenshot analysed by a separate vision model; use it for images, canvas, charts, or when the page plainly shows something the DOM does not explain
-- {"action":"finish","final_answer":"..."}   end the run with the answer
+"#
+        .to_string();
+    if look_enabled {
+        prompt.push_str(
+            "- {\"action\":\"look\",\"question\":\"what does the banner say?\"}   a screenshot analysed by a separate vision model; use it for images, canvas, charts, or when the page plainly shows something the DOM does not explain\n",
+        );
+    } else {
+        prompt.push_str(
+            "- look is switched off for this run: work from the tree, `read` and `eval` only.\n",
+        );
+    }
+    prompt.push_str(LOOK_TAIL);
+    prompt
+}
+
+const LOOK_TAIL: &str = r#"- {"action":"finish","final_answer":"..."}   end the run with the answer
 
 Reading the page dump:
 - A page dump is an accessibility tree, one element per line, and every element carries its ref, e.g. [ref=e12]. Refs are the only way to click or fill.
-- Later steps show only what changed: "unchanged since step N" means every ref from step N still works. "DOM CHANGE since step N" replaces the listed lines; every line it does not mention is unchanged and its refs are still valid.
+- Later steps show only what changed: "unchanged since step N" means every ref from step N still works. "DOM CHANGE since step N" lists the lines that were removed and the lines that were added; every line it does not mention is unchanged and its refs are still valid.
 - Ask for the whole tree whenever you are unsure: {"action":"snapshot","full":true}. After a navigation, a backwards move or a tab switch the next dump is full anyway, and old refs are gone.
 
 Running actions:
-- Run one action at a time in the order you write them; the batch stops at the first failure and at any action that changes the page. Anything after that point is dropped, and the next step tells you what happened plus the new page dump.
+- Run one action at a time in the order you write them; the batch stops at the first failure, at any navigation and at any tab change. Anything after that point is dropped, and the next step tells you what happened plus the new page dump.
 - Put the risky action first, read the result, then decide the next one.
 - If an action fails, read the error; do not repeat the same action blindly. Change the approach, take a full snapshot, or use look.
 
 Answering:
 - finish only when the question is really answered; the final answer is the entire output the user sees. Write it in the user's language.
 - You must not invent numbers, names, prices or dates. Quote the page.
-"#
-}
+"#;
 
 /// Per-step block: results of the previous actions, then the page as it is now.
 pub fn build_user_prompt(
@@ -86,13 +99,14 @@ mod tests {
             }],
             delta,
             tree,
+            removed: Vec::new(),
             note: None,
         }
     }
 
     #[test]
     fn system_prompt_lists_the_actions_including_a_full_snapshot() {
-        let prompt = system_prompt();
+        let prompt = system_prompt(true);
         assert!(prompt.contains("snapshot"), "{prompt}");
         assert!(prompt.contains("full:true"), "the escape hatch must be visible: {prompt}");
         for action in [
@@ -105,11 +119,19 @@ mod tests {
 
     #[test]
     fn system_prompt_states_the_three_delta_rules_and_batch_rules() {
-        let prompt = system_prompt();
+        let prompt = system_prompt(true);
         assert!(prompt.contains("still valid"), "{prompt}");
         assert!(prompt.to_lowercase().contains("navigate"), "{prompt}");
         assert!(prompt.contains("one action"), "batch rules: {prompt}");
         assert!(prompt.contains("must not invent"), "no-invented-numbers rule: {prompt}");
+    }
+
+    #[test]
+    fn the_system_prompt_does_not_advertise_a_disabled_look() {
+        let off = system_prompt(false);
+        assert!(!off.contains("\"action\":\"look\""), "{off}");
+        assert!(off.contains("look is switched off"), "{off}");
+        assert!(system_prompt(true).contains("\"action\":\"look\""), "look must be listed when on");
     }
 
     #[test]

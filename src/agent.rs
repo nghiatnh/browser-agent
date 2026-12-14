@@ -76,6 +76,12 @@ pub trait Driver: Send {
     async fn act(&mut self, action: &Action) -> Result<Outcome>;
     /// Screenshot analysed by the eyes model; text back, image dropped.
     async fn look(&mut self, question: &str) -> Result<String>;
+
+    /// False when `--look false`, the budget is spent, or the eyes model
+    /// already rejected an image: then the prompt must not advertise `look`.
+    fn look_ready(&self) -> bool {
+        false
+    }
 }
 
 pub async fn run_agent(
@@ -84,7 +90,7 @@ pub async fn run_agent(
     brain: LlmClient,
 ) -> Result<String> {
     let mut messages: Vec<Value> = vec![
-        json!({"role": "system", "content": crate::prompt::system_prompt()}),
+        json!({"role": "system", "content": crate::prompt::system_prompt(driver.look_ready())}),
         json!({"role": "user", "content": format!("TASK: {}", cfg.prompt)}),
     ];
     // The first dump is always full; afterwards the daemon delta is applied to
@@ -154,7 +160,24 @@ pub async fn run_agent(
                     if outcome.url_changed || outcome.tab_changed {
                         force_full = true;
                     }
-                    if outcome.failed || outcome.url_changed || outcome.tab_changed {
+                    if outcome.failed {
+                        // One free look at what the page shows now; it counts
+                        // against the per-run budget.
+                        if driver.look_ready() {
+                            match driver
+                                .look("An action just failed. Describe what the page shows now, especially any error, dialog or overlay.")
+                                .await
+                            {
+                                Ok(text) => results.push(format!("look -> {text}")),
+                                Err(err) => {
+                                    results.push(format!("look failed: {err:#}"));
+                                }
+                            }
+                        }
+                        debug!(step, "batch stopped early");
+                        break;
+                    }
+                    if outcome.url_changed || outcome.tab_changed {
                         debug!(step, "batch stopped early");
                         break;
                     }
@@ -324,6 +347,7 @@ mod tests {
                 "- link \"A\" [ref=e1]".to_string(),
                 "- link \"B\" [ref=e2]".to_string(),
             ],
+            removed: Vec::new(),
             note: None,
         }
     }
@@ -401,6 +425,10 @@ mod tests {
         async fn look(&mut self, question: &str) -> Result<String> {
             self.state.lock().unwrap().looks.push(question.to_string());
             Ok("a blue button".to_string())
+        }
+
+        fn look_ready(&self) -> bool {
+            true
         }
     }
 
@@ -483,6 +511,26 @@ mod tests {
             "a failed click does not change pages: {:?}",
             driver.observes()
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_action_takes_one_look_at_the_page() {
+        let server = ChatServer::start(vec![
+            reply(&format!("{},{}", click("@e1"), click("@e2"))),
+            finish("done"),
+        ])
+        .await;
+        let driver = FakeDriver::new().fail_on("click", "element is covered");
+        run_agent(cfg(2), &mut driver.clone(), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(
+            driver.looks().len(),
+            1,
+            "a failed action gets exactly one look, not one per retry"
+        );
+        let second = server.request(1).unwrap().to_string();
+        assert!(second.contains("a blue button"), "the look must reach the model: {second}");
     }
 
     #[tokio::test]

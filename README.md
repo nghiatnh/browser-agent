@@ -100,8 +100,8 @@ từng action gửi thẳng daemon, dừng batch khi action fail hoặc trang đ
   delta: `unchanged` hoặc một hunk "thay N dòng ở dòng L".
 - Model tự xin lại cây đầy đủ bằng `{"action":"snapshot","full":true}`; wrapper tự
   force full sau mọi thay đổi baseline.
-- Batch dừng ngay khi một action fail hoặc làm đổi trang: model không bao giờ click
-  bằng ref nó chưa thấy.
+- Batch dừng ngay khi một action fail, khi URL đổi (wrapper kiểm tra `url` sau mỗi
+  click/Enter/eval) hoặc khi đổi tab: model không bao giờ click bằng ref nó chưa thấy.
 
 ## Action set
 
@@ -135,7 +135,8 @@ chỉ câu trả lời text. Dùng khi trang có ảnh/canvas/chart hoặc khi D
 - **Không có attach mode** (`CDP_URL`): agent luôn mở Chrome với profile riêng của
   session. Muốn xem thì `--headed`, không đụng vào Chrome cá nhân.
 - Wire protocol **pin theo agent-browser v0.45.0** (xem [docs/wire.md](docs/wire.md)).
-  Nâng version phải chạy lại spike.
+  Session do version khác tạo sẽ bị từ chối kèm 2 version, không đoán mò. Nâng
+  version phải chạy lại spike.
 - Chỉ những gì agent-browser expose: không có API riêng cho iframe/shadow DOM phức
   tạp; `read`/`eval` là đường đọc text.
 - Một session chỉ chạy một run một lúc (`flock`); run thứ hai exit 2 ngay.

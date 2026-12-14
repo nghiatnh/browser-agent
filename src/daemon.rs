@@ -16,8 +16,13 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Config, EnvMap};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The wire protocol this build was written and tested against; the daemon
+/// records the version it runs in `<session>.version`.
+pub const EXPECTED_VERSION: &str = "0.45.0";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(20);
+const SOCKET_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default)]
 pub struct DaemonReply {
@@ -47,8 +52,12 @@ impl DaemonReply {
 #[derive(Debug)]
 pub struct DaemonClient {
     reader: BufReader<UnixStream>,
+    dir: PathBuf,
     session: String,
     next_id: u64,
+    /// Set when a request timed out, the socket broke, or a reply did not match
+    /// its request: the byte stream can no longer be trusted.
+    poisoned: bool,
 }
 
 impl DaemonClient {
@@ -83,11 +92,14 @@ impl DaemonClient {
                     path.display()
                 )
             })?;
+        check_version(dir, session)?;
         debug!(socket = %path.display(), "daemon socket connected");
         Ok(Self {
             reader: BufReader::new(stream),
+            dir: dir.to_path_buf(),
             session: session.to_string(),
             next_id: 0,
+            poisoned: false,
         })
     }
 
@@ -96,15 +108,33 @@ impl DaemonClient {
         self.call_with_timeout(action, extra, timeout).await
     }
 
+    /// Drop the broken connection and open a fresh one to the same session. The
+    /// daemon keeps running; only our stream to it was unusable.
+    pub async fn reconnect(&mut self) -> Result<()> {
+        info!(session = %self.session, "reconnecting to the daemon");
+        let fresh = Self::connect_at(&self.dir, &self.session).await?;
+        self.reader = fresh.reader;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
     pub async fn call_with_timeout(
         &mut self,
         action: &str,
         extra: Value,
         timeout: Duration,
     ) -> Result<DaemonReply> {
+        if self.poisoned {
+            bail!("the daemon connection is out of sync; reconnect before sending `{action}`");
+        }
         self.next_id += 1;
+        let request_id = format!("{}-{}", std::process::id(), self.next_id);
         let mut request = json!({
-            "id": format!("{}-{}", std::process::id(), self.next_id),
+            "id": request_id,
             "action": action,
         });
         if let (Some(obj), Some(patch)) = (request.as_object_mut(), extra.as_object()) {
@@ -117,7 +147,7 @@ impl DaemonClient {
         let mut line = serde_json::to_string(&request).context("serializing request")?;
         line.push('\n');
 
-        tokio::time::timeout(timeout, async {
+        let attempt = tokio::time::timeout(timeout, async {
             let stream = self.reader.get_mut();
             stream.write_all(line.as_bytes()).await?;
             stream.flush().await?;
@@ -128,6 +158,14 @@ impl DaemonClient {
             }
             let value: Value = serde_json::from_str(response.trim())
                 .with_context(|| format!("bad daemon response: {}", response.trim()))?;
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                if id != request_id {
+                    bail!(
+                        "daemon answered request `{request_id}` with reply id `{id}`; \
+                         the stream is out of sync"
+                    );
+                }
+            }
             let reply = DaemonReply {
                 success: value.get("success").and_then(Value::as_bool).unwrap_or(false),
                 data: value.get("data").cloned(),
@@ -143,20 +181,48 @@ impl DaemonClient {
             };
             Ok::<DaemonReply, anyhow::Error>(reply)
         })
-        .await
-        .map_err(|_| anyhow!("{action} timed out after {:?}", timeout))?
-    }
+        .await;
 
-    pub fn session(&self) -> &str {
-        &self.session
+        match attempt {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(err)) => {
+                // A half-read line would corrupt the next reply.
+                self.poisoned = true;
+                Err(err)
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(anyhow!("{action} timed out after {timeout:?}"))
+            }
+        }
     }
 }
 
 fn timeout_for(action: &str) -> Duration {
     match action {
+        // A validated `wait` can ask for 60s, and Chrome needs room to answer.
+        "wait" => Duration::from_secs(75),
         "snapshot" | "screenshot" | "navigate" | "read" => Duration::from_secs(60),
         _ => Duration::from_secs(30),
     }
+}
+
+/// A session created by another version may answer with a different envelope,
+/// which would be silently misinterpreted; refuse instead.
+fn check_version(dir: &Path, session: &str) -> Result<()> {
+    let path = dir.join(format!("{session}.version"));
+    let Ok(version) = std::fs::read_to_string(&path) else {
+        // No record yet: the daemon writes it at startup, later calls re-check.
+        return Ok(());
+    };
+    let version = version.trim();
+    if version.is_empty() || version == EXPECTED_VERSION {
+        return Ok(());
+    }
+    bail!(
+        "session `{session}` is served by agent-browser {version}, but this build speaks the \
+         {EXPECTED_VERSION} wire protocol; run ./install.sh, or pass another --session"
+    )
 }
 
 /// `agent-browser`'s socket directory, same precedence as the CLI.
@@ -214,7 +280,7 @@ async fn bootstrap(dir: &Path, cfg: &Config) -> Result<()> {
             stderr.trim()
         );
     }
-    wait_for_socket(dir, &cfg.session, Duration::from_secs(15)).await
+    wait_for_socket(dir, &cfg.session, SOCKET_WAIT).await
 }
 
 async fn wait_for_socket(dir: &Path, session: &str, timeout: Duration) -> Result<()> {
@@ -418,6 +484,76 @@ mod tests {
             elapsed < Duration::from_millis(1000),
             "timed out only after {elapsed:?}, so the passed timeout was ignored"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_foreign_id_is_an_error_not_a_misattribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let _seen = spawn_fake_daemon(dir.path(), "s", |_| {
+            json!({"id": "someone-else", "success": true, "data": {"ok": 1}})
+        })
+        .await;
+        let mut client = DaemonClient::connect_at(dir.path(), "s").await.unwrap();
+        let err = client.call("url", json!({})).await.unwrap_err();
+        assert!(format!("{err:#}").contains("out of sync"), "{err:#}");
+        let again = client.call("url", json!({})).await.unwrap_err();
+        assert!(format!("{again:#}").contains("reconnect"), "{again:#}");
+    }
+
+    #[tokio::test]
+    async fn a_timeout_poisons_the_connection_until_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            // First connection: swallow the request, answer much later.
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let _ = lines.next_line().await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let _ = write.write_all(b"{\"success\":true}\n").await;
+            }
+            // Second connection (after reconnect): answer immediately.
+            if let Ok((stream, _)) = listener.accept().await {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let reply = json!({"id": request["id"], "success": true, "data": {"url": "https://x/"}});
+                    let mut out = serde_json::to_string(&reply).unwrap();
+                    out.push('\n');
+                    let _ = write.write_all(out.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut client = DaemonClient::connect_at(dir.path(), "s").await.unwrap();
+        let err = client
+            .call_with_timeout("url", json!({}), Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        let refused = client.call("url", json!({})).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("out of sync"), "{refused:#}");
+
+        client.reconnect().await.unwrap();
+        let reply = client.call("url", json!({})).await.unwrap();
+        assert_eq!(reply.data()["url"], "https://x/");
+    }
+
+    #[tokio::test]
+    async fn a_session_from_another_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _listener = UnixListener::bind(dir.path().join("s.sock")).unwrap();
+        std::fs::write(dir.path().join("s.version"), "0.44.0").unwrap();
+        let err = DaemonClient::connect_at(dir.path(), "s").await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("0.44.0"), "{text}");
+        assert!(text.contains(EXPECTED_VERSION), "{text}");
+
+        std::fs::write(dir.path().join("s.version"), EXPECTED_VERSION).unwrap();
+        assert!(DaemonClient::connect_at(dir.path(), "s").await.is_ok());
     }
 
     #[tokio::test]

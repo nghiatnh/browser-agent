@@ -7,7 +7,8 @@ use browser_agent::config::{effective_env, Cli, Config};
 use browser_agent::daemon::{socket_dir, SessionLock};
 use browser_agent::llm::LlmClient;
 use clap::Parser;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -30,10 +31,12 @@ async fn run() -> Result<()> {
     let _lock = SessionLock::acquire(&socket_dir, &cfg.session)?;
 
     let brain = LlmClient::new(cfg.brain.clone())?;
-    let mut driver = BrowserDriver::connect(&cfg).await?;
+    let deadline = tokio::time::Instant::now() + cfg.timeout;
+    let mut driver = BrowserDriver::connect_in(&socket_dir, &cfg).await?;
     let timeout = cfg.timeout;
 
-    match tokio::time::timeout(timeout, run_agent(cfg, &mut driver, brain)).await {
+    // The deadline covers the whole run, not just the brain loop.
+    match tokio::time::timeout_at(deadline, run_agent(cfg, &mut driver, brain)).await {
         Ok(Ok(answer)) => {
             // The only thing this program ever writes to stdout.
             println!("{answer}");
@@ -50,12 +53,46 @@ async fn run() -> Result<()> {
     }
 }
 
+/// Opens the log file per write and falls back to stderr if that ever fails:
+/// logging must never panic a run that is otherwise fine.
+struct LogFile {
+    path: PathBuf,
+}
+
+impl Write for LogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(mut file) => file.write(buf),
+            Err(_) => std::io::stderr().write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for LogFile {
+    type Writer = LogFile;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogFile {
+            path: self.path.clone(),
+        }
+    }
+}
+
 fn init_tracing(log_file: Option<&Path>) -> Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("browser_agent=info,agent_browser=warn"));
     match log_file {
         Some(path) => {
-            let file = std::fs::OpenOptions::new()
+            // Fail before touching the browser if the log file is unusable.
+            std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(path)
@@ -63,7 +100,9 @@ fn init_tracing(log_file: Option<&Path>) -> Result<()> {
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
                 .with_ansi(false)
-                .with_writer(move || file.try_clone().expect("cloning the log file"))
+                .with_writer(LogFile {
+                    path: path.to_path_buf(),
+                })
                 .init();
         }
         None => {

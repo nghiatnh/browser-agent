@@ -17,6 +17,12 @@ const READ_CHARS: usize = 8000;
 /// Enough of an `eval` result to be useful, little enough to never blow up a
 /// prompt.
 const EVAL_CHARS: usize = 2000;
+/// A screenshot bigger than this is a page problem, not something to ship to
+/// the eyes model.
+const MAX_SCREENSHOT_BYTES: usize = 3 * 1024 * 1024;
+/// Requests that can be repeated after a reconnect because they cannot change
+/// the page. Mutations are never retried: their result is unknown.
+const READ_ONLY: &[&str] = &["snapshot", "tab_list", "url", "title", "read"];
 
 pub struct BrowserDriver {
     daemon: DaemonClient,
@@ -24,20 +30,18 @@ pub struct BrowserDriver {
     tree: Vec<String>,
     tabs: Vec<TabInfo>,
     step: usize,
+    /// Step that already used its one `look`; `None` when none was used.
+    look_step: Option<usize>,
+    /// URL of the last observation, to notice a click that navigated.
+    last_url: Option<String>,
     screenshot_dir: std::path::PathBuf,
 }
 
 impl BrowserDriver {
     /// Connect (starting the daemon when needed) and reset the session to one
     /// blank tab, so a run never observes the leftovers of the previous run.
-    pub async fn connect(cfg: &Config) -> Result<Self> {
-        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-        let dir = crate::daemon::socket_dir(&env);
-        Self::connect_in(&dir, cfg).await
-    }
-
-    /// Same, with an explicit socket directory (tests keep it out of the user's
-    /// session directory).
+    /// Connect (starting the daemon when needed) using an explicit socket
+    /// directory, then reset the session to one blank tab.
     pub async fn connect_in(dir: &std::path::Path, cfg: &Config) -> Result<Self> {
         let daemon = DaemonClient::connect_in(dir, cfg).await?;
         let mut driver = Self {
@@ -46,15 +50,42 @@ impl BrowserDriver {
             tree: Vec::new(),
             tabs: Vec::new(),
             step: 0,
+            look_step: None,
+            last_url: None,
             screenshot_dir: cfg.screenshot_dir.clone(),
         };
         driver.reset_session().await?;
         Ok(driver)
     }
 
+    /// One daemon request with the documented recovery: a broken stream costs
+    /// one reconnect, and only a read-only request is repeated.
+    async fn call(
+        &mut self,
+        action: &str,
+        params: Value,
+    ) -> Result<crate::daemon::DaemonReply> {
+        match self.daemon.call(action, params.clone()).await {
+            Ok(reply) => Ok(reply),
+            Err(err) => {
+                warn!(action, error = %format!("{err:#}"), "daemon request failed, reconnecting");
+                self.daemon
+                    .reconnect()
+                    .await
+                    .with_context(|| format!("reconnecting before `{action}`"))?;
+                if READ_ONLY.contains(&action) {
+                    self.daemon.call(action, params).await
+                } else {
+                    Err(err.context(format!(
+                        "`{action}` was sent but its result is unknown after a reconnect"
+                    )))
+                }
+            }
+        }
+    }
+
     pub async fn reset_session(&mut self) -> Result<()> {
         let reply = self
-            .daemon
             .call("tab_list", json!({}))
             .await
             .context("listing tabs before the run")?;
@@ -67,25 +98,24 @@ impl BrowserDriver {
             .find(|tab| tab.active)
             .or_else(|| self.tabs.first())
             .map(|tab| tab.id.clone());
-        if let Some(keep) = &keep {
-            for tab in &self.tabs {
-                if &tab.id != keep {
-                    if let Err(err) = self
-                        .daemon
-                        .call("tab_close", json!({ "tabId": tab.id }))
-                        .await
-                    {
-                        warn!(tab = %tab.id, error = %format!("{err:#}"), "closing a leftover tab failed");
-                    }
+        if let Some(keep) = keep.clone() {
+            let stale: Vec<String> = self
+                .tabs
+                .iter()
+                .filter(|tab| tab.id != keep)
+                .map(|tab| tab.id.clone())
+                .collect();
+            for id in stale {
+                if let Err(err) = self.call("tab_close", json!({ "tabId": id })).await {
+                    warn!(tab = %id, error = %format!("{err:#}"), "closing a leftover tab failed");
                 }
             }
-            let _ = self
-                .daemon
-                .call("tab_switch", json!({ "tabId": keep }))
-                .await;
+            if let Err(err) = self.call("tab_switch", json!({ "tabId": keep })).await {
+                warn!(tab = %keep, error = %format!("{err:#}"), "switching to the kept tab failed");
+            }
+            self.tabs.retain(|tab| tab.id == keep);
         }
         let blank = self
-            .daemon
             .call("navigate", json!({ "url": "about:blank" }))
             .await
             .context("opening about:blank")?;
@@ -101,7 +131,6 @@ impl BrowserDriver {
     /// `tab_list`, merged into the shape `Observation::parse` reads.
     async fn snapshot(&mut self, force_full: bool) -> Result<Observation> {
         let reply = self
-            .daemon
             .call(
                 "snapshot",
                 json!({ "interactive": true, "delta": !force_full }),
@@ -123,15 +152,22 @@ impl BrowserDriver {
             merged["title"] = title.clone();
         }
 
-        match self.daemon.call("tab_list", json!({})).await {
+        match self.call("tab_list", json!({})).await {
             Ok(reply) if reply.success => {
                 if let Some(tabs) = reply.data().get("tabs") {
                     merged["tabs"] = tabs.clone();
                 }
                 self.tabs = tabs_from(reply.data());
             }
-            Ok(reply) => warn!(error = %reply.error_text(), "tab_list failed next to the snapshot"),
-            Err(err) => warn!(error = %format!("{err:#}"), "tab_list failed next to the snapshot"),
+            Ok(reply) => {
+                // Stale ids would be approved by validation; empty ids fail safe.
+                self.tabs.clear();
+                warn!(error = %reply.error_text(), "tab_list failed next to the snapshot");
+            }
+            Err(err) => {
+                self.tabs.clear();
+                warn!(error = %format!("{err:#}"), "tab_list failed next to the snapshot");
+            }
         }
 
         Observation::parse(&merged, &self.tree, force_full)
@@ -149,7 +185,6 @@ impl BrowserDriver {
             .with_context(|| format!("writing {}", tree_path.display()))?;
         let shot_path = self.screenshot_dir.join(format!("last-{stamp}.jpg"));
         let reply = self
-            .daemon
             .call(
                 "screenshot",
                 json!({
@@ -183,9 +218,11 @@ impl BrowserDriver {
 impl Driver for BrowserDriver {
     async fn observe(&mut self, force_full: bool) -> Result<Observation> {
         self.step += 1;
+        self.look_step = None;
         match self.snapshot(force_full).await {
             Ok(observation) => {
                 self.tree = observation.tree.clone();
+                self.last_url = Some(observation.url.clone());
                 Ok(observation)
             }
             Err(err) if !force_full => {
@@ -214,7 +251,6 @@ impl Driver for BrowserDriver {
             });
         };
         let reply = self
-            .daemon
             .call(name, params)
             .await
             .with_context(|| format!("daemon request `{name}`"))?;
@@ -245,9 +281,23 @@ impl Driver for BrowserDriver {
             action,
             Action::TabNew { .. } | Action::TabSwitch { .. } | Action::TabClose { .. }
         ) {
-            if let Ok(reply) = self.daemon.call("tab_list", json!({})).await {
+            if let Ok(reply) = self.call("tab_list", json!({})).await {
                 if reply.success {
                     self.tabs = tabs_from(reply.data());
+                }
+            }
+        }
+
+        // A click, Enter or a script can navigate without telling us; the URL is
+        // the only cheap proof, and it decides whether the batch may continue.
+        if !outcome.failed && may_navigate(action) {
+            if let Ok(reply) = self.call("url", json!({})).await {
+                if let Some(url) = reply.data().get("url").and_then(Value::as_str) {
+                    if self.last_url.as_deref() != Some(url) {
+                        outcome.url_changed = true;
+                        outcome.detail.push_str(&format!(" (now on {url})"));
+                        self.last_url = Some(url.to_string());
+                    }
                 }
             }
         }
@@ -256,16 +306,24 @@ impl Driver for BrowserDriver {
         Ok(outcome)
     }
 
+    fn look_ready(&self) -> bool {
+        self.eyes.as_ref().is_some_and(|eyes| eyes.available())
+    }
+
     async fn look(&mut self, question: &str) -> Result<String> {
         let step = self.step;
-        let Some(eyes) = self.eyes.as_mut() else {
+        if self.look_step == Some(step) {
+            bail!("only one look per step; ask again after the next observation");
+        }
+        let Some(eyes) = self.eyes.as_ref() else {
             bail!("look is off for this run (--look false or no eyes model)");
         };
-        std::fs::create_dir_all(eyes.dir())
-            .with_context(|| format!("creating {}", eyes.dir().display()))?;
+        let dir = eyes.dir().to_path_buf();
         let path = eyes.path_for(step);
+        self.look_step = Some(step);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
         let reply = self
-            .daemon
             .call(
                 "screenshot",
                 json!({
@@ -283,9 +341,32 @@ impl Driver for BrowserDriver {
         let bytes = tokio::fs::read(&path)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
+        if bytes.len() > MAX_SCREENSHOT_BYTES {
+            let _ = tokio::fs::remove_file(&path).await;
+            bail!(
+                "the screenshot is {} bytes, over the {} byte cap; shrink the window first",
+                bytes.len(),
+                MAX_SCREENSHOT_BYTES
+            );
+        }
         // The image is only needed until the eyes model has seen it.
         let _ = tokio::fs::remove_file(&path).await;
+        let Some(eyes) = self.eyes.as_mut() else {
+            bail!("look was switched off mid-call");
+        };
         eyes.look(&bytes, question).await
+    }
+}
+
+/// Whether a successful action could have changed the URL without a tab change.
+fn may_navigate(action: &Action) -> bool {
+    match action {
+        Action::Navigate { .. } | Action::Back | Action::Click { .. } | Action::Eval { .. } => true,
+        Action::TypeText { enter: true, .. } => true,
+        Action::Press { key } => {
+            key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return")
+        }
+        _ => false,
     }
 }
 
@@ -595,6 +676,29 @@ mod tests {
             &json!({"result": "Example Domain"}),
         );
         assert!(outcome.detail.contains("Example Domain"), "{}", outcome.detail);
+    }
+
+    #[test]
+    fn only_actions_that_can_navigate_are_url_checked() {
+        for one in [
+            "{\"action\":\"click\",\"ref\":\"@e1\"}",
+            "{\"action\":\"press\",\"key\":\"Enter\"}",
+            "{\"action\":\"type\",\"ref\":\"@e1\",\"text\":\"x\",\"enter\":true}",
+            "{\"action\":\"eval\",\"script\":\"location.href='https://x/'\"}",
+            "{\"action\":\"navigate\",\"url\":\"https://x/\"}",
+            "{\"action\":\"back\"}",
+        ] {
+            assert!(may_navigate(&action(one)), "{one} must be URL-checked");
+        }
+        for one in [
+            "{\"action\":\"fill\",\"ref\":\"@e1\",\"text\":\"x\"}",
+            "{\"action\":\"type\",\"ref\":\"@e1\",\"text\":\"x\"}",
+            "{\"action\":\"scroll\",\"delta_y\":10}",
+            "{\"action\":\"read\"}",
+            "{\"action\":\"press\",\"key\":\"Tab\"}",
+        ] {
+            assert!(!may_navigate(&action(one)), "{one} must not cost a URL request");
+        }
     }
 
     #[test]

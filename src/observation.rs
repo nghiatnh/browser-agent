@@ -35,6 +35,9 @@ pub struct Observation {
     pub delta: TreeDelta,
     /// Full tree after applying the delta; what the model is shown.
     pub tree: Vec<String>,
+    /// Lines the hunk deleted, so the prompt can say what disappeared instead of
+    /// pointing at line numbers the model cannot reconstruct.
+    pub removed: Vec<String>,
     /// Something worth logging but not worth failing over.
     pub note: Option<String>,
 }
@@ -48,6 +51,17 @@ impl Observation {
             .ok_or_else(|| anyhow::anyhow!("snapshot response has no `snapshot` field"))?;
         let delta = parse_delta(snapshot, force_full)?;
         let tree = apply(previous, &delta)?;
+        let removed = match &delta {
+            TreeDelta::Hunk {
+                start_line,
+                delete_count,
+                ..
+            } if *start_line <= previous.len() => {
+                let end = (*start_line + delete_count).min(previous.len());
+                previous[*start_line..end].to_vec()
+            }
+            _ => Vec::new(),
+        };
 
         let url = text_field(data, "url")
             .or_else(|| text_field(data, "origin"))
@@ -69,6 +83,7 @@ impl Observation {
             tabs,
             delta,
             tree,
+            removed,
             note: (!notes.is_empty()).then(|| notes.join("; ")),
         })
     }
@@ -112,22 +127,26 @@ impl Observation {
                     out.push('\n');
                 }
             }
-            TreeDelta::Hunk {
-                start_line,
-                delete_count,
-                lines,
-            } => {
+            TreeDelta::Hunk { lines, .. } => {
                 out.push_str(&format!(
-                    "DOM CHANGE since {step}: at line {start_line} (0-based) replace {delete_count} \
-                     line(s) with {} line(s):\n",
-                    lines.len()
+                    "DOM CHANGE since {step}: only these lines differ from that tree.\n"
                 ));
-                for line in lines {
-                    out.push_str(line);
-                    out.push('\n');
+                if !self.removed.is_empty() {
+                    out.push_str("removed:\n");
+                    for line in &self.removed {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                if !lines.is_empty() {
+                    out.push_str("added:\n");
+                    for line in lines {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
                 }
                 out.push_str(&format!(
-                    "All other lines are as shown in {step}; their refs are still valid.\n"
+                    "All other lines are exactly as in {step}; their refs are still valid.\n"
                 ));
             }
         }
@@ -316,6 +335,7 @@ mod tests {
             tabs: tabs_fixture(),
             delta,
             tree,
+            removed: Vec::new(),
             note: None,
         }
     }
@@ -376,11 +396,12 @@ mod tests {
         };
         assert!(apply(&prev_fixture(), &delta).is_err());
         let parsed = Observation::parse(
-            &json!({"treeChange": {"startLine": 9, "deleteCount": 0, "lines": ["x"]}}),
+            &json!({"snapshot": {"kind": "delta", "treeChange": {"startLine": 9, "deleteCount": 0, "lines": "x"}}}),
             &prev_fixture(),
             false,
         );
-        assert!(parsed.is_err(), "parse must not swallow a bad hunk");
+        let err = parsed.unwrap_err();
+        assert!(format!("{err:#}").contains("line"), "parse must not swallow a bad hunk: {err:#}");
     }
 
     #[test]
@@ -503,7 +524,7 @@ mod tests {
 
     #[test]
     fn hunk_render_says_the_rest_is_unchanged() {
-        let obs = obs_with(
+        let mut obs = obs_with(
             TreeDelta::Hunk {
                 start_line: 1,
                 delete_count: 1,
@@ -514,11 +535,27 @@ mod tests {
                 "- link \"C\" [ref=e3]".to_string(),
             ],
         );
+        obs.removed = vec!["- link \"B\" [ref=e2]".to_string()];
         let text = obs.render_for_prompt(Some(3));
         assert!(text.contains("DOM CHANGE since step 3"), "{text}");
-        assert!(text.contains("line 1"), "{text}");
-        assert!(text.contains("- link \"C\" [ref=e3]"), "{text}");
+        assert!(text.contains("removed:\n- link \"B\" [ref=e2]"), "{text}");
+        assert!(text.contains("added:\n- link \"C\" [ref=e3]"), "{text}");
+        assert!(!text.contains("line 1"), "no line numbers: {text}");
         assert!(text.contains("still valid"), "{text}");
+    }
+
+    #[test]
+    fn a_parsed_hunk_reports_the_lines_it_replaced() {
+        let obs = Observation::parse(
+            &json!({"snapshot": {"kind": "delta",
+                "treeChange": {"startLine": 1, "deleteCount": 1, "lines": "- link \"C\" [ref=e3]"}}}),
+            &prev_fixture(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(obs.removed, vec!["- link \"B\" [ref=e2]".to_string()]);
+        let text = obs.render_for_prompt(Some(1));
+        assert!(text.contains("- link \"B\" [ref=e2]"), "the model must see what vanished: {text}");
     }
 
     #[test]
