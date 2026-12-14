@@ -120,27 +120,28 @@ Vì vậy `VISION_*` mặc định fallback về `DEEPSEEK_*`; đổi sang provi
 → exit 0, **4 bước, 11.4s**, trả đúng: tên đầy đủ, 2 samples, 5.3k cells, 2021.
 Agent tự đóng popup "What's new?", cuộn danh sách, đọc đúng hàng bảng. Profile persistent giữ `localStorage` nên các lần sau không gặp lại popup.
 
-### 5.2 Đăng nhập — FAIL vì server từ chối, không phải vì automation
+### 5.2 Đăng nhập — PASS với mật khẩu đúng
 
-Kết quả agent: mở được dialog, điền đúng email + mật khẩu, submit nhiều cách (click, Enter, gõ lại, click toạ độ) nhưng UI không đổi và **không hiện lỗi**.
+Lần đầu (mật khẩu sai, thiếu ký tự đầu) API trả `{"message":"Login was unsuccessful","status":5}` và **UI không hiện lỗi gì** — agent mở dialog, điền đúng email/password, submit 4 kiểu (click, Enter, gõ lại, click toạ độ) mà không biết vì sao fail. Đây là **bug UX của app** (nuốt lỗi đăng nhập), không phải lỗi automation: probe chứng minh giá trị vào đúng field và request được gửi.
 
-Chẩn đoán bằng `examples/login_probe.rs` (CDP thật + network tap):
+Với mật khẩu đúng, `POST /api/v1/user/login` trả:
 
-```
-[probe] input values after typing: [... {"type":"text","value":"nghia@bioturing.com"},
-                                       {"type":"password","value":"<password>"}]
-[probe]   200 POST https://talk2data.bioturing.com/api/v1/user/login
-[probe] auth body: {"message":"Login was unsuccessful","status":5}
-[probe] cookies: chỉ _ga, t2d-version-id — KHÔNG có session cookie
+```json
+{"message":{"app_number":33976359,"email_id":"nghia@bioturing.com","expired_at":0,"landing_page_url":"","llm_status":false},"status":0}
 ```
 
-Kết luận:
-- Automation đúng: giá trị vào đúng field (React nhận), request được gửi, không có lỗi nhập liệu.
-- Server trả **HTTP 200** nhưng body `status: 5, "Login was unsuccessful"` ⇒ tài khoản/mật khẩu không được chấp nhận cho app này (có thể cần mật khẩu khác, hoặc tài khoản chưa được cấp quyền talk2data).
-- **Bug UX của app**: lỗi đăng nhập bị nuốt, không hiển thị message, không có phản hồi trực quan. Đây là lý do agent (và người dùng) không thể biết nguyên nhân.
-- Ảnh trạng thái: `/tmp/opencode/t2d_shots/login_state.jpg` (form đúng, dialog vẫn mở, không có thông báo lỗi).
+và set cookie **HttpOnly `t2dauth`** (325 ký tự, domain `talk2data.bioturing.com`). UI chuyển sang trạng thái đăng nhập: banner "limited data" biến mất, menu có thêm **Collections**, **Sonya Beta**, badge **Downloaded** trên các study đã tải, avatar `NG`.
 
-Không thử thêm mật khẩu khác: một lần thử với thông tin được cung cấp là đủ, tránh hành vi dò mật khẩu.
+Vì profile Chrome là persistent, cookie session được giữ giữa các lần chạy: run sau của agent khởi động **đã đăng nhập** (không còn banner) — đã kiểm chứng bằng task:
+
+> "xác nhận đăng nhập + tổng studies/cells + 2 study mới nhất 2025"
+
+→ exit 0, 10 bước, 39.8s: tự mở filter **Publication Year**, đặt 2025–2026, đọc `583 studies | 74.2m cells`, liệt kê GSE267929 (50.8k cells) và GSE234919 (9.9k cells). Điểm trừ nhỏ: agent nhận nhầm avatar `NG` ở góc dưới-trái thành "1 NG" ở header và click sai toạ độ vài lần trước khi kết luận đúng.
+
+Ảnh trạng thái đăng nhập: `/tmp/opencode/t2d_shots/login_state.jpg`.
+
+**Bảo mật**: mật khẩu chỉ truyền qua argv cho example chẩn đoán, không nằm trong repo, không nằm trong tài liệu; log tạm đã được scrub. Không thử nhiều mật khẩu (tránh hành vi dò).
+
 
 ## 6. Hạn chế đã biết
 

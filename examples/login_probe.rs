@@ -98,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
     .await?;
     let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let login_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
     let login_reqs_tap = Arc::clone(&login_reqs);
     let calls_tap = Arc::clone(&calls);
     let tap_page = page.clone();
@@ -266,6 +267,16 @@ async fn main() -> anyhow::Result<()> {
     let login_ids = login_reqs.lock().unwrap().clone();
     eprintln!("[probe] auth calls captured: {}", login_ids.len());
     for id in login_ids {
+        let post = chromiumoxide::cdp::browser_protocol::network::GetRequestPostDataParams::new(
+            chromiumoxide::cdp::browser_protocol::network::RequestId::from(id.clone()),
+        );
+        match page.execute(post).await {
+            Ok(data) => {
+                let masked = mask_secrets(&data.result.post_data);
+                eprintln!("[probe] login payload: {}", &masked[..masked.len().min(400)]);
+            }
+            Err(err) => eprintln!("[probe] getRequestPostData failed: {err:#}"),
+        }
         let params = chromiumoxide::cdp::browser_protocol::network::GetResponseBodyParams::new(
             chromiumoxide::cdp::browser_protocol::network::RequestId::from(id.clone()),
         );
