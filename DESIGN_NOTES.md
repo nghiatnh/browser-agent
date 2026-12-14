@@ -165,7 +165,37 @@ Hai bug thật gặp khi test, đã sửa:
 
 E2E (không LLM): `popup_becomes_active_and_tabs_switch_and_close`, `screencast_follows_the_active_tab` — 5/5 test pass.
 
-## 7. Hạn chế đã biết
+## 7. So với Playwright (đo, 14/12/2026)
+
+Cùng một trang fixture (`/tmp/opencode/bench/page.html`), cùng `/usr/bin/google-chrome`
+headless, 1280x800. Code: `examples/proto_bench.rs` (Rust + chromiumoxide) vs
+`/tmp/opencode/bench/bench.js` (Node + playwright-core 1.66). Median, n=200 (n=10 cho
+`click(elem)` vì mỗi lần đều có settle).
+
+| Việc | browser-agent (Rust/CDP) | Playwright (Node) |
+|---|---|---|
+| Khởi động tới trang sẵn sàng | **627–714 ms** (gồm ~200–300 ms chờ target ổn định) | **269 ms** + `goto` 31 ms + eval đầu 22 ms |
+| `evaluate("1+1")` | **0.32 ms** | 1.10 ms |
+| Lấy box 1 phần tử | **0.42 ms** (JS `getBoundingClientRect`) | 5.42 ms (`getContentQuads` + retry) |
+| 1 cú click chuột (move/down/up) | 16.7 ms (14.9 ms là `mouseMoved` chờ frame) | **1.08 ms** |
+| `click(element_id)` đầy đủ của agent | 408 ms (**có settle 400 ms + kiểm tra URL**) | 33.8 ms (actionability check) |
+| `insertText` | **0.55 ms** | 0.93 ms |
+| 1 phím | **0.48 ms** | 2.09 ms |
+
+Kết luận: **không nhanh hơn đáng kể**. Ở tầng CDP hai bên ngang nhau (mình nhanh
+hơn ở evaluate/phím, chậm hơn ở click vì chờ frame). Còn với task thật, chi phí
+LLM áp đảo:
+
+| Run | Bước | Tổng | LLM | Phần còn lại |
+|---|---|---|---|---|
+| HN top 1 (attach) | 2 | 4.8 s | 2.89 s (1.62 + 1.27) | ~1.9 s: launch+settle |
+| Multi-tab fixture | 5 | 6.9 s | 4.57 s | ~2.3 s: launch 0.6 + 2×settle sau navigate + click settle |
+
+⇒ Chênh lệch vài ms mỗi action là **<1%** thời gian task. Lợi thế thật của
+browser-agent không nằm ở tốc độ mà ở: 1 binary tĩnh 18 MB (không cần Node/runtime),
+.stdout chỉ có đáp án, và kiểm soát trực tiếp screencast → ảnh lỗi 0 ms.
+
+## 8. Hạn chế đã biết
 
 1. **Iframe / shadow-DOM** không thấy (som.js chỉ quét light DOM của top document). Tab thì đã hỗ trợ, nhưng `window.open` bị popup-blocker chặn (không phải user gesture) thì không có gì để nhận.
 2. **HTML tĩnh thuần** (không có phần tử tương tác) thì DOM block rỗng; agent phải dùng `read_text` — prompt đã nhắc.

@@ -111,6 +111,7 @@ Chẩn đoán tay (không cần LLM):
 cargo run --release --example smoke -- tests/fixtures/form.html   # kiểm tra lớp CDP
 cargo run --release --example vision_probe -- https://example.com # kiểm tra screencast/vision
 cargo run --release --example login_probe -- <url> <email> <password>  # chẩn đoán form login + network tap
+cargo run --release --example proto_bench                            # đo chi phí từng primitive CDP (so với Playwright: DESIGN_NOTES §7)
 ```
 
 ## Ghi chú thiết kế
