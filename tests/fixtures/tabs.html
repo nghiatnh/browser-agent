@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Tabs fixture</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; margin: 40px; }
+    button, a { font-size: 16px; padding: 8px 12px; margin: 6px; display: inline-block; }
+  </style>
+</head>
+<body>
+  <h1>Main tab</h1>
+  <p id="status">main-page</p>
+  <button id="open">Open popup</button>
+  <a id="blank" href="popup.html" target="_blank">Blank link</a>
+  <script>
+    document.getElementById('open').addEventListener('click', function () {
+      // window.open with features: Chrome creates a separate popup target
+      window.open('popup.html', 'ba_popup', 'width=420,height=320');
+    });
+  </script>
+</body>
+</html>

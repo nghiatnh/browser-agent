@@ -88,6 +88,17 @@ pub enum BrowserAction {
         max_chars: Option<u32>,
     },
     Back,
+    NewTab {
+        #[serde(default)]
+        url: Option<String>,
+    },
+    SwitchTab {
+        tab_id: u32,
+    },
+    CloseTab {
+        #[serde(default)]
+        tab_id: Option<u32>,
+    },
     WriteLog {
         message: String,
     },
@@ -129,6 +140,15 @@ impl BrowserAction {
             BrowserAction::Wait { ms } => format!("wait {ms}ms"),
             BrowserAction::ReadText { scope, .. } => format!("read_text ({scope:?})"),
             BrowserAction::Back => "back".to_string(),
+            BrowserAction::NewTab { url } => match url {
+                Some(url) => format!("new_tab {url}"),
+                None => "new_tab".to_string(),
+            },
+            BrowserAction::SwitchTab { tab_id } => format!("switch_tab [{tab_id}]"),
+            BrowserAction::CloseTab { tab_id } => match tab_id {
+                Some(id) => format!("close_tab [{id}]"),
+                None => "close_tab (current)".to_string(),
+            },
             BrowserAction::WriteLog { message } => format!("log \"{message}\""),
             BrowserAction::SaveErrorScreenshot { reason } => format!("screenshot \"{reason}\""),
             BrowserAction::Finish { .. } => "finish".to_string(),
@@ -345,7 +365,11 @@ pub fn parse_agent_response(raw: &str) -> Result<(AgentResponse, String)> {
 }
 
 /// Semantic validation against the DOM snapshot the model just saw.
-pub fn validate_actions(actions: &[BrowserAction], element_ids: &HashSet<u32>) -> Vec<String> {
+pub fn validate_actions(
+    actions: &[BrowserAction],
+    element_ids: &HashSet<u32>,
+    tab_ids: &HashSet<u32>,
+) -> Vec<String> {
     let mut problems = Vec::new();
     if actions.is_empty() {
         problems.push("actions array is empty: always include at least one action".to_string());
@@ -392,6 +416,38 @@ pub fn validate_actions(actions: &[BrowserAction], element_ids: &HashSet<u32>) -
                     || url.starts_with("file://"))
                 {
                     problems.push(format!("{label}: url must be absolute http(s)"));
+                }
+            }
+            BrowserAction::NewTab { url } => {
+                let absolute = url.as_deref().is_none_or(|url| {
+                    url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("about:blank")
+                        || url.starts_with("file://")
+                });
+                if !absolute {
+                    problems.push(format!("{label}: url must be absolute http(s)"));
+                }
+            }
+            BrowserAction::SwitchTab { tab_id } => {
+                if !tab_ids.contains(tab_id) {
+                    problems.push(format!(
+                        "{label}: tab_id {tab_id} does not exist (open tabs: {})",
+                        summarize_ids(tab_ids)
+                    ));
+                }
+            }
+            BrowserAction::CloseTab { tab_id } => {
+                if let Some(id) = tab_id {
+                    if !tab_ids.contains(id) {
+                        problems.push(format!(
+                            "{label}: tab_id {id} does not exist (open tabs: {})",
+                            summarize_ids(tab_ids)
+                        ));
+                    }
+                }
+                if tab_ids.len() <= 1 {
+                    problems.push(format!("{label}: cannot close the last open tab"));
                 }
             }
             BrowserAction::ClickCoords { x, y } => {
@@ -507,7 +563,7 @@ mod tests {
                 final_answer: "x".into(),
             },
         ];
-        let problems = validate_actions(&actions, &ids(&[1, 2]));
+        let problems = validate_actions(&actions, &ids(&[1, 2]), &ids(&[1]));
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("element_id 99"));
         assert!(problems[1].contains("not allowed"));
@@ -521,7 +577,7 @@ mod tests {
             },
             BrowserAction::Back,
         ];
-        let problems = validate_actions(&actions, &ids(&[]));
+        let problems = validate_actions(&actions, &ids(&[]), &ids(&[1]));
         assert!(problems.iter().any(|p| p.contains("finish must be the last")));
     }
 
@@ -532,7 +588,7 @@ mod tests {
             element_id: None,
             max_chars: None,
         }];
-        let problems = validate_actions(&actions, &ids(&[]));
+        let problems = validate_actions(&actions, &ids(&[]), &ids(&[1]));
         assert!(problems.iter().any(|p| p.contains("requires element_id")));
     }
 

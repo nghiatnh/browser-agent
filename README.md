@@ -75,9 +75,18 @@ Thứ tự tìm Chrome: `CHROME_PATH` → `CHROME` → `/usr/bin/google-chrome*`
 
 ## Action set
 
-`navigate`, `click`, `click_coords`, `type`, `select_option`, `hover`, `press_key`, `scroll`, `wait`, `read_text`, `back`, `write_log`, `save_error_screenshot`, `finish`.
+`navigate`, `click`, `click_coords`, `type`, `select_option`, `hover`, `press_key`, `scroll`, `wait`, `read_text`, `back`, `new_tab`, `switch_tab`, `close_tab`, `write_log`, `save_error_screenshot`, `finish`.
 
 Batch được thực thi tuần tự; sau mỗi action làm đổi trang, agent kiểm tra URL + `element_id` còn tồn tại, lệch thì cắt batch và báo lại cho vòng sau (tránh click mù vào toạ độ cũ).
+
+### Nhiều tab (kể cả popup OAuth)
+
+- Prompt có block `TABS`: mỗi tab là `[id] title - url`, tab đang active đánh dấu `*`; `element_id` luôn thuộc tab đang active.
+- Popup `window.open` / link `target=_blank` được **tự nhận và tự chuyển sang active** ngay sau click/Enter (đối chiếu danh sách target với sổ tab), nên flow "Đăng nhập bằng Google" làm tiếp được trong tab mới; xong thì `switch_tab` về tab cũ.
+- `tab_id` không bao giờ tái sử dụng; đóng tab active thì tab bên trái thành active; **không cho đóng tab cuối cùng**.
+- Tab action làm id phần tử cũ mất hiệu lực → batch tự dừng sau tab action.
+- Screencast/vision/ảnh lỗi **đi theo tab active** (stop tab cũ, clear buffer, start tab mới) nên ảnh lỗi không bao giờ là frame của tab khác.
+- Chế độ `CDP_URL` (bám Chrome đang chạy): tab của người dùng **không** bị nhận, không bị switch, không bị đóng; chỉ tab do agent mở mới được đóng khi thoát.
 
 ## Cơ chế tiết kiệm
 
@@ -94,7 +103,7 @@ cargo test                     # unit tests (không cần Chrome, không cần A
 BROWSER_AGENT_E2E=1 cargo test # thêm e2e trên Chrome headless với fixture HTML local
 ```
 
-Fixture e2e phủ: `som.js`, click chuột thật, `type` (kể cả fallback native setter cho controlled input), `<select>`, click phần tử nằm ngoài viewport (auto scroll-into-view), `read_text`.
+Fixture e2e phủ: `som.js`, click chuột thật, `type` (kể cả fallback native setter cho controlled input), `<select>`, click phần tử nằm ngoài viewport (auto scroll-into-view), `read_text`, popup `window.open` tự thành tab active + `switch_tab`/`close_tab` + chặn đóng tab cuối, screencast chạy lại theo tab mới.
 
 Chẩn đoán tay (không cần LLM):
 

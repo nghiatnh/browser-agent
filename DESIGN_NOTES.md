@@ -8,8 +8,8 @@ Spec gốc: `~/Downloads/browser_agent_specification.md`.
 | Chủ đề | Quyết định | Lý do |
 |---|---|---|
 | CDP crate | `chromiumoxide` **0.9.1** (spec ghi 0.7.0) | 0.7.0 sinh protocol từ ~Chrome 127, máy này chạy Chrome **158**; 0.9.1 mới hơn, cùng hệ tokio, bỏ hẳn async-std |
-| Danh sách action | `navigate, click, click_coords, type, select_option, hover, press_key, scroll, wait, read_text, back, write_log, save_error_screenshot, finish` | Spec thiếu khả năng **đọc** nội dung (chỉ dom tương tác + 1–2 câu vision) nên không thể lấy giá/tiêu đề chính xác; thêm `read_text` (read-only) và các action tương tác cơ bản. Vẫn là closed toolset: không bash, không file, không HTTP tùy ý |
-| Multi-tab | **Không** (1 tab active) | Giữ mô hình quan sát đơn giản; screencast chỉ theo tab active |
+| Danh sách action | `navigate, click, click_coords, type, select_option, hover, press_key, scroll, wait, read_text, back, new_tab, switch_tab, close_tab, write_log, save_error_screenshot, finish` | Spec thiếu khả năng **đọc** nội dung (chỉ dom tương tác + 1–2 câu vision) nên không thể lấy giá/tiêu đề chính xác; thêm `read_text` (read-only) và các action tương tác cơ bản. Vẫn là closed toolset: không bash, không file, không HTTP tùy ý |
+| Multi-tab | **Có** (sổ tab + 1 tab active, popup tự nhận) | OAuth/login hiện đại mở tab mới (`window.open`, `target=_blank`) — không có multi-tab là hỏng flow đăng nhập. Chi tiết + 2 bug đã sửa: §6 |
 | `som.js` | Quét **toàn trang** + cờ `onscreen`, tự `scrollIntoView` khi click | Spec giới hạn viewport ⇒ phần tử dưới fold không bao giờ click được, agent phải scroll mù |
 | Batch | Chạy tuần tự; trước mỗi action id-based kiểm tra element còn tồn tại; action gây đổi URL thì **cắt batch** | Click vào toạ độ cũ không báo lỗi — nó click sai chỗ. Cắt batch an toàn hơn crash |
 | Soft barrier vision | Adaptive **1200ms**, bỏ entry cũ hơn lần drain trước | Vision call thật ~1.4s; barrier 400ms của spec gần như luôn trả timeline rỗng |
@@ -143,9 +143,31 @@ Vì profile Chrome là persistent, cookie session được giữ giữa các l�
 **Bảo mật**: mật khẩu chỉ truyền qua argv cho example chẩn đoán, không nằm trong repo, không nằm trong tài liệu; log tạm đã được scrub. Không thử nhiều mật khẩu (tránh hành vi dò).
 
 
-## 6. Hạn chế đã biết
+## 6. Nhiều tab (thêm 14/12/2026)
 
-1. **Một tab**. Không switch tab, không iframe/shadow-DOM (som.js chỉ quét light DOM của top document).
+Thiết kế:
+
+| Thành phần | Quyết định |
+|---|---|
+| Sổ tab | `Vec<TabHandle{id, page, target, url, title, created_by_us}>` + `active`, `next_tab_id`. Id bắt đầu từ 1, **không bao giờ tái sử dụng** (đóng `[2]` rồi mở tab mới ⇒ `[3]`). |
+| Active tab | Mọi action, `som.js`, screencast, ảnh lỗi đều đọc `self.page()` = tab active. Đổi tab ⇒ `snapshot` reset (id phần tử cũ không thể resolve nhầm document khác). |
+| Nhận popup | Sau click / Enter / `press_key`, đối chiếu `Browser.pages()` với sổ tab; target lạ ⇒ nhận (id mới) và **activate luôn**. `observe()` cũng reconcile trước khi dựng prompt nên popup không "vô hình" quá 1 bước. |
+| Screencast | Gắn với tab active: `stop_screencast` (StopScreencast + abort task + `send_replace(None)` xoá frame cũ) rồi `start_screencast` (listener trước, oneshot sync, rồi mới StartScreencast). |
+| Batch | `ActionOutcome.tab_changed` ⇒ agent dừng batch, vì id phần tử thuộc tab khác. Tab action nên đứng cuối batch. |
+| An toàn | Không đóng tab cuối (`refusing to close the last open tab`). Ở `CDP_URL`, tab có trước khi attach **không** bị nhận (nằm trong `ignore_targets`), chỉ tab do agent mở mới bị đóng khi shutdown. |
+
+Hai bug thật gặp khi test, đã sửa:
+
+1. **Tab `chrome://new-tab-page` của Chrome bị nhận làm popup** ⇒ mọi test fail vì agent "chuyển" sang tab NTP. Sửa: chỉ nhận target `http(s)://`/`file://` (`is_adoptable`); `chrome://`, `devtools://`, `about:blank` bị bỏ qua.
+2. **Ở `CDP_URL`, tab của người dùng bị nhận rồi bị đóng khi shutdown** (lần chạy thử đã đóng sạch 2 tab của user và Chrome thoát). Nguyên nhân: handler discover target **bất đồng bộ** sau connect, nên snapshot "tab có trước" chụp lúc rỗng. Sửa: chụp lại sau khi tạo tab của mình và **chờ danh sách ổn định** (2 lần liên tiếp giống nhau, tối đa 3s), cộng thêm cờ `acted` (chưa action thì không reconcile). Kiểm chứng lại: attach vào Chrome có 2 tab user → agent chạy xong, 2 tab user còn nguyên, tab của agent bị đóng, popup `window.open` vẫn được nhận.
+
+Đo thực tế (headless, fixture local): task "mở tabs.html → Open popup → điền Account + Allow trong tab popup → switch về tab 1 → trả title 2 tab" = **5 bước, 6.9s**, exit 0. Ở chế độ attach: popup nhận là `[2]`, `active tab changed tab=2`, làm việc trong đó, `switch_tab` về `[1]`, tab của user không bị chạm.
+
+E2E (không LLM): `popup_becomes_active_and_tabs_switch_and_close`, `screencast_follows_the_active_tab` — 5/5 test pass.
+
+## 7. Hạn chế đã biết
+
+1. **Iframe / shadow-DOM** không thấy (som.js chỉ quét light DOM của top document). Tab thì đã hỗ trợ, nhưng `window.open` bị popup-blocker chặn (không phải user gesture) thì không có gì để nhận.
 2. **HTML tĩnh thuần** (không có phần tử tương tác) thì DOM block rỗng; agent phải dùng `read_text` — prompt đã nhắc.
 3. **Error screenshot** lấy từ buffer chỉ khi vision bật; khi `--enable-vision false` sẽ fallback 1 lần `Page.captureScreenshot` (có log rõ ràng).
 4. **Site chống bot mạnh** (Google Flights, captcha) có thể vẫn chặn; profile persistent + `navigator.webdriver=false` chỉ giảm chứ không xoá.

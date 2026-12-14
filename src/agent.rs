@@ -17,11 +17,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-pub const SYSTEM_PROMPT: &str = r#"You are a fast, precise browser automation agent. You control ONE Chrome tab through a closed set of JSON actions. You cannot run shell commands, read or write files, or call any other API.
+pub const SYSTEM_PROMPT: &str = r#"You are a fast, precise browser automation agent. You control Chrome through a closed set of JSON actions. You cannot run shell commands, read or write files, or call any other API.
 
 Every turn you get:
 - TASK: the user's goal, and the language its final answer must use.
 - STEP: current step and the step budget.
+- TABS: every open tab as `[id] title - url`, the active one marked with `*`. Element ids in the DOM block belong to the ACTIVE tab only.
 - DOM: the interactive elements of the page with numeric ids, tag/type, label text, current value, center coordinates and an `offscreen` marker. `[data-ba-id]` tags are refreshed on every turn, so ids are only valid for the DOM block you are looking at.
 - VISION TIMELINE: short English descriptions of what the screen showed, oldest first. Use it for popups, cookie banners, toasts, errors, loading states and blockage. It is not a source of exact text or numbers.
 - HISTORY: your previous thoughts, actions and their results.
@@ -42,6 +43,9 @@ Available actions (executed strictly in order):
 - {"action":"wait","ms":800}
 - {"action":"read_text","scope":"page"|"viewport"|"element","element_id":7,"max_chars":6000}
 - {"action":"back"}
+- {"action":"new_tab","url":"https://..."}             url optional; the new tab becomes active
+- {"action":"switch_tab","tab_id":2}
+- {"action":"close_tab","tab_id":2}                    tab_id optional (defaults to the active tab)
 - {"action":"write_log","message":"..."}
 - {"action":"save_error_screenshot","reason":"..."}
 - {"action":"finish","final_answer":"..."}
@@ -56,7 +60,8 @@ Operating rules:
 7. FINISH AS SOON AS YOU HAVE THE ANSWER. final_answer must be plain text, in the language of TASK, with the concrete values you actually read and the source URL. No markdown, no preamble, no guesses.
 8. Never claim numbers you did not read from the page. If the task is impossible (blocked, login required, page dead), finish with a short explanation of what blocked you.
 9. Be economical: prefer 1 batch per step, at most 8 actions per batch.
-10. Do not repeat a finished sub-goal; keep track of progress in the HISTORY block."#;
+10. Do not repeat a finished sub-goal; keep track of progress in the HISTORY block.
+11. Tabs: an OAuth/login popup or a target=_blank link switches the active tab automatically - the result says "a popup opened tab [N], which is now active". Continue the flow in that tab (pick the account, type credentials, allow), then use switch_tab to return where you started. Tab actions invalidate every element id, so a tab action stops its batch; put it last or alone."#;
 
 pub async fn run(cfg: Config) -> Result<String> {
     let vision = if cfg.enable_vision {
@@ -117,15 +122,17 @@ impl Agent {
                 debug!(step, frame = i, "vision: {text}");
             }
 
-            let observation = build_observation(
-                &self.cfg.prompt,
+            let tabs = self.browser.tabs_info().await;
+            let observation = build_observation(&Observation {
+                prompt: &self.cfg.prompt,
                 step,
-                self.cfg.max_steps,
-                self.browser.snapshot(),
-                &timeline,
-                &history,
-                note.as_deref(),
-            );
+                max_steps: self.cfg.max_steps,
+                tabs: &tabs,
+                snapshot: self.browser.snapshot(),
+                timeline: &timeline,
+                history: &history,
+                note: note.as_deref(),
+            });
             messages.push(json!({"role": "user", "content": observation}));
 
             let (response, response_json) = self.think(step, &mut messages).await?;
@@ -184,6 +191,14 @@ impl Agent {
                     Ok(outcome) => {
                         debug!(step, action = %action.summary(), detail = %outcome.detail, "action ok");
                         step_results.push(format!("{} -> ok ({})", action.summary(), outcome.detail));
+                        if outcome.tab_changed && idx + 1 < response.actions.len() {
+                            note = Some(format!(
+                                "the active tab changed right after '{}'; remaining actions in the batch were skipped because element ids belong to another tab",
+                                action.summary()
+                            ));
+                            step_results.push(note.clone().unwrap());
+                            break;
+                        }
                         if outcome.url_changed && idx + 1 < response.actions.len() {
                             note = Some(format!(
                                 "page navigated right after '{}'; remaining actions in the batch were skipped",
@@ -245,6 +260,7 @@ impl Agent {
     /// Ask the brain, validate, allow exactly one corrective retry.
     async fn think(&self, step: usize, messages: &mut Vec<Value>) -> Result<(crate::llm::AgentResponse, String)> {
         let ids = self.browser.snapshot().element_ids();
+        let tab_ids = self.browser.tab_ids();
         let mut last_problems = String::new();
 
         for attempt in 1..=2 {
@@ -264,7 +280,8 @@ impl Agent {
 
             match parse_agent_response(&raw) {
                 Ok((response, json_text)) => {
-                    let problems = crate::llm::validate_actions(&response.actions, &ids);
+                    let problems =
+                        crate::llm::validate_actions(&response.actions, &ids, &tab_ids);
                     if problems.is_empty() {
                         return Ok((response, json_text));
                     }
@@ -290,19 +307,35 @@ impl Agent {
     }
 }
 
-fn build_observation(
-    prompt: &str,
+/// Everything one prompt turn needs; grouped to keep the signature honest.
+struct Observation<'a> {
+    prompt: &'a str,
     step: usize,
     max_steps: usize,
-    snapshot: &crate::browser::DomSnapshot,
-    timeline: &[String],
-    history: &[String],
-    note: Option<&str>,
-) -> String {
+    tabs: &'a [crate::browser::TabInfo],
+    snapshot: &'a crate::browser::DomSnapshot,
+    timeline: &'a [String],
+    history: &'a [String],
+    note: Option<&'a str>,
+}
+
+fn build_observation(obs: &Observation<'_>) -> String {
+    let Observation {
+        prompt,
+        step,
+        max_steps,
+        tabs,
+        snapshot,
+        timeline,
+        history,
+        note,
+    } = *obs;
     let mut out = String::new();
     out.push_str("TASK (answer in the same language as this task):\n");
     out.push_str(prompt);
     out.push_str(&format!("\n\nSTEP: {step}/{max_steps}\n\n"));
+    out.push_str(&render_tabs(tabs));
+    out.push('\n');
     out.push_str(&snapshot.render());
 
     out.push_str("\nVISION TIMELINE (oldest to newest, English):\n");
@@ -329,6 +362,24 @@ fn build_observation(
     out.push_str(&format!(
         "\nReply with ONE JSON object: {{\"thought\":\"...\",\"actions\":[...]}} (max {MAX_BATCH_ACTIONS} actions).\n"
     ));
+    out
+}
+
+/// `TABS:` block: which tabs exist and which one owns the element ids below.
+fn render_tabs(tabs: &[crate::browser::TabInfo]) -> String {
+    let mut out = format!(
+        "TABS ({} open; * = active, element ids below belong to it):\n",
+        tabs.len()
+    );
+    for tab in tabs {
+        out.push_str(&format!(
+            "{} [{}] {} - {}\n",
+            if tab.active { "*" } else { " " },
+            tab.id,
+            truncate(&tab.title, 60),
+            truncate(&tab.url, 120)
+        ));
+    }
     out
 }
 
@@ -370,21 +421,30 @@ mod tests {
         let raw = r#"{"url":"https://x.test","title":"T","scrollY":0,"docH":900,"viewportH":800,"count":1,
           "elements":[{"id":1,"tag":"a","type":"","text":"Story","placeholder":"","x":5.0,"y":6.0,"onscreen":true,"w":50,"h":10}]}"#;
         let snapshot: DomSnapshot = serde_json::from_str(raw).unwrap();
-        let obs = build_observation(
-            "find the top story",
-            2,
-            20,
-            &snapshot,
-            &["Page shows a list of links.".to_string()],
-            &["step 1: thought: look || actions: click [1]".to_string()],
-            Some("element [9] disappeared"),
-        );
+        let tabs = vec![crate::browser::TabInfo {
+            id: 1,
+            title: "T".into(),
+            url: "https://x.test".into(),
+            active: true,
+        }];
+        let obs = build_observation(&Observation {
+            prompt: "find the top story",
+            step: 2,
+            max_steps: 20,
+            tabs: &tabs,
+            snapshot: &snapshot,
+            timeline: &["Page shows a list of links.".to_string()],
+            history: &["step 1: thought: look || actions: click [1]".to_string()],
+            note: Some("element [9] disappeared"),
+        });
         assert!(obs.contains("TASK (answer in the same language as this task):"));
         assert!(obs.contains("[1] a \"Story\""));
         assert!(obs.contains("VISION TIMELINE"));
         assert!(obs.contains("HISTORY:"));
         assert!(obs.contains("LAST STEP NOTE: element [9] disappeared"));
         assert!(obs.contains("STEP: 2/20"));
+        assert!(obs.contains("TABS (1 open; * = active"));
+        assert!(obs.contains("* [1] T - https://x.test"));
     }
 
     #[test]

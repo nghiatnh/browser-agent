@@ -18,7 +18,9 @@ use chromiumoxide::cdp::browser_protocol::input::{
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat, StartScreencastParams,
+    StopScreencastParams,
 };
+use chromiumoxide::cdp::browser_protocol::target::TargetId;
 use chromiumoxide::handler::viewport::Viewport;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
@@ -36,6 +38,20 @@ const SOM_JS: &str = include_str!("som.js");
 const LOAD_TIMEOUT_MS: u64 = 5_000;
 const QUIET_MS: u64 = 300;
 const CLICK_SETTLE_MS: u64 = 400;
+const FIRST_TAB_ID: u32 = 1;
+
+/// Pages worth adopting: real documents. `chrome://`, `devtools://` and blank
+/// targets are Chrome internals, never part of the task.
+fn is_adoptable(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://")
+}
+
+fn popup_note(tab: Option<u32>) -> String {
+    match tab {
+        Some(id) => format!(" (a popup opened tab [{id}], which is now active)"),
+        None => String::new(),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,16 +178,57 @@ pub struct ActionOutcome {
     pub detail: String,
     pub mutated: bool,
     pub url_changed: bool,
+    /// The active tab changed (explicit tab action or an adopted popup), so the
+    /// element ids of the current step are stale and the batch must stop.
+    pub tab_changed: bool,
+}
+
+/// One open tab as shown to the brain.
+#[derive(Debug, Clone)]
+pub struct TabInfo {
+    pub id: u32,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+}
+
+struct TabHandle {
+    id: u32,
+    page: Page,
+    target: TargetId,
+    /// Last url/title we saw, used when a CDP roundtrip fails.
+    url: String,
+    title: String,
+    /// Tabs the user already had open before we connected are never adopted,
+    /// but the flag also guards shutdown in attached mode.
+    created_by_us: bool,
+}
+
+struct Screencast {
+    tab_id: u32,
+    task: JoinHandle<()>,
 }
 
 pub struct BrowserSession {
-    page: Page,
+    tabs: Vec<TabHandle>,
+    active: u32,
+    next_tab_id: u32,
+    /// Tabs that existed before this session started (attached mode: the user's
+    /// own tabs) - never adopted, never closed.
+    ignore_targets: HashSet<TargetId>,
     snapshot: DomSnapshot,
+    shot_tx: watch::Sender<Option<Vec<u8>>>,
     shot_rx: watch::Receiver<Option<Vec<u8>>>,
+    screencast: Option<Screencast>,
+    vision: Option<Arc<VisionPipeline>>,
     screenshot_dir: PathBuf,
     tasks: Vec<JoinHandle<()>>,
     browser: Option<Browser>,
     connected: bool,
+    /// Set once the session performed its first action. Until then a page we
+    /// do not know about is more likely a late discovery of the user's tabs
+    /// than a popup, so adoption stays off.
+    acted: bool,
     viewport: (u32, u32),
 }
 
@@ -243,92 +300,143 @@ impl BrowserSession {
         let page = browser.new_page("about:blank").await?;
         let _ = page.bring_to_front().await;
 
-        let (tx, rx) = watch::channel(None::<Vec<u8>>);
-        let mut tasks = vec![handler_task];
-
-        if let Some(pipeline) = vision {
-            // Screencast only when the vision pipeline is enabled: it is the
-            // source of both the "instant" error screenshots and the timeline.
-            // everyNthFrame stays at 1: with 3, a static page that only paints
-            // once or twice never produces a frame at all (no timeline, no
-            // error shot). API spam is already prevented by the 400ms throttle
-            // and the 3% pixel diff in the vision pipeline.
-            let params = StartScreencastParams::builder()
-                .format(StartScreencastFormat::Jpeg)
-                .quality(60i64)
-                .every_nth_frame(1i64)
-                .max_width(cfg.viewport.0 as i64)
-                .max_height(cfg.viewport.1 as i64)
-                .build();
-
-            // The listener must be registered *before* streaming starts: a
-            // static page only emits a frame or two, and anything sent before
-            // registration is lost forever (no vision timeline, no error shot).
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
-            let sc_page = page.clone();
-            let sc_task = tokio::spawn(async move {
-                let mut events = match sc_page.event_listener::<EventScreencastFrame>().await {
-                    Ok(stream) => {
-                        let _ = ready_tx.send(true);
-                        stream
-                    }
-                    Err(err) => {
-                        warn!("screencast listener failed: {err:#}");
-                        let _ = ready_tx.send(false);
-                        return;
-                    }
-                };
-                while let Some(frame) = events.next().await {
-                    let b64: &str = frame.data.as_ref();
-                    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok();
-                    if let Some(bytes) = decoded {
-                        // 1. hand the newest frame to the error-shot slot (0 ms latency)
-                        let _ = tx.send(Some(bytes.clone()));
-                        // 2. ack immediately so Chrome keeps streaming
-                        if let Err(err) = sc_page
-                            .execute(ScreencastFrameAckParams::new(frame.session_id))
-                            .await
-                        {
-                            debug!("screencast ack failed: {err:#}");
-                        }
-                        // 3. throttle + pixel-diff + async vision call
-                        pipeline.submit(bytes);
-                    } else {
-                        let _ = sc_page
-                            .execute(ScreencastFrameAckParams::new(frame.session_id))
-                            .await;
-                    }
+        // Tabs that predate this session are never adopted, switched to or
+        // closed: in attached mode they are the user's own tabs. The handler
+        // discovers existing targets asynchronously right after launch/connect,
+        // so wait for the list to settle instead of trusting one early call.
+        let own_target = page.target_id().clone();
+        let mut ignore_targets = HashSet::new();
+        let mut previous: HashSet<TargetId> = HashSet::new();
+        let mut stable = 0;
+        for _ in 0..30 {
+            let current: HashSet<TargetId> = browser
+                .pages()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|page| page.target_id().clone())
+                .collect();
+            if current == previous && !current.is_empty() {
+                stable += 1;
+                if stable >= 2 {
+                    ignore_targets = current;
+                    break;
                 }
-                debug!("screencast stream ended");
-            });
-
-            if ready_rx.await.unwrap_or(false) {
-                page.execute(params)
-                    .await
-                    .context("Page.startScreencast")?;
+            } else {
+                stable = 0;
             }
-            tasks.push(sc_task);
+            previous = current;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        if ignore_targets.is_empty() {
+            ignore_targets = previous;
+        }
+        ignore_targets.remove(&own_target);
 
-        Ok(Self {
-            page,
+        let (tx, rx) = watch::channel(None::<Vec<u8>>);
+        let tasks = vec![handler_task];
+
+        let mut session = Self {
+            tabs: vec![TabHandle {
+                id: FIRST_TAB_ID,
+                target: page.target_id().clone(),
+                page,
+                url: String::new(),
+                title: String::new(),
+                created_by_us: true,
+            }],
+            active: FIRST_TAB_ID,
+            next_tab_id: FIRST_TAB_ID + 1,
+            ignore_targets,
             snapshot: DomSnapshot::default(),
+            shot_tx: tx,
             shot_rx: rx,
+            screencast: None,
+            vision,
             screenshot_dir: cfg.screenshot_dir.clone(),
             tasks,
             browser: Some(browser),
             connected,
+            acted: false,
             viewport: cfg.viewport,
-        })
+        };
+        session.start_screencast().await?;
+        Ok(session)
     }
 
     pub fn snapshot(&self) -> &DomSnapshot {
         &self.snapshot
     }
 
-    /// Raw page handle, for diagnostics/probes (the agent itself never uses it).
+    /// Page of the active tab.
     pub fn page(&self) -> &Page {
-        &self.page
+        &self.active_tab().page
+    }
+
+    fn active_tab(&self) -> &TabHandle {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == self.active)
+            .unwrap_or_else(|| &self.tabs[0])
+    }
+
+    /// Ids of every open tab, for action validation.
+    pub fn tab_ids(&self) -> HashSet<u32> {
+        self.tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    /// Every open tab with title/url, for the TABS block in the prompt.
+    pub async fn tabs_info(&self) -> Vec<TabInfo> {
+        let mut out = Vec::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            let is_active = tab.id == self.active;
+            // The active tab usually has a fresh snapshot; a tab that was just
+            // activated does not, so fall back to a live query.
+            let mut url = if is_active {
+                self.snapshot.url.clone()
+            } else {
+                tab.url.clone()
+            };
+            let mut title = if is_active {
+                self.snapshot.title.clone()
+            } else {
+                tab.title.clone()
+            };
+            if !url.is_empty() && !is_active {
+                out.push(TabInfo {
+                    id: tab.id,
+                    title,
+                    url,
+                    active: false,
+                });
+                continue;
+            }
+            // A dead tab must never stall the loop.
+            if let Ok(Ok(Some(fresh))) =
+                tokio::time::timeout(Duration::from_millis(1500), tab.page.url()).await
+            {
+                if !fresh.is_empty() {
+                    url = fresh;
+                }
+            }
+            if let Ok(Ok(fresh)) = tokio::time::timeout(
+                Duration::from_millis(1500),
+                tab.page.evaluate("document.title"),
+            )
+            .await
+            {
+                if let Ok(fresh) = fresh.into_value::<String>() {
+                    title = fresh;
+                }
+            }
+            out.push(TabInfo {
+                id: tab.id,
+                title,
+                url,
+                active: is_active,
+            });
+        }
+        out
     }
 
     /// True once at least one screencast frame has reached the watch channel.
@@ -338,8 +446,12 @@ impl BrowserSession {
 
     /// Observe: re-tag interactive elements and read the page metadata.
     pub async fn observe(&mut self) -> Result<()> {
+        // A popup opened by a previous action (window.open + late navigation)
+        // is followed here, before the prompt is built, so the model never
+        // sees a stale tab twice in a row.
+        self.maybe_follow_popup().await;
         let raw = self
-            .page
+            .page()
             .evaluate(SOM_JS)
             .await
             .context("evaluating som.js")?
@@ -352,12 +464,17 @@ impl BrowserSession {
             elements = snapshot.elements.len(),
             "observation ready"
         );
+        let (url, title) = (snapshot.url.clone(), snapshot.title.clone());
         self.snapshot = snapshot;
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == self.active) {
+            tab.url = url;
+            tab.title = title;
+        }
         Ok(())
     }
 
     pub async fn current_url(&self) -> String {
-        self.page
+        self.page()
             .evaluate("location.href")
             .await
             .ok()
@@ -367,7 +484,7 @@ impl BrowserSession {
 
     pub async fn element_exists(&self, id: u32) -> bool {
         let expr = format!("!!document.querySelector('[data-ba-id=\"{id}\"]')");
-        self.page
+        self.page()
             .evaluate(expr.as_str())
             .await
             .ok()
@@ -376,10 +493,16 @@ impl BrowserSession {
     }
 
     pub async fn execute(&mut self, action: &BrowserAction) -> Result<ActionOutcome> {
+        let outcome = self.execute_inner(action).await?;
+        self.acted = true;
+        Ok(outcome)
+    }
+
+    async fn execute_inner(&mut self, action: &BrowserAction) -> Result<ActionOutcome> {
         match action {
             BrowserAction::Navigate { url } => {
                 let before = self.current_url().await;
-                self.page
+                self.page()
                     .goto(url.as_str())
                     .await
                     .with_context(|| format!("navigate to {url}"))?;
@@ -389,6 +512,7 @@ impl BrowserSession {
                     detail: format!("navigated to {after}"),
                     mutated: true,
                     url_changed: after != before,
+                    tab_changed: false,
                 })
             }
             BrowserAction::Click { element_id } => {
@@ -401,14 +525,17 @@ impl BrowserSession {
                 if url_changed {
                     self.settle(LOAD_TIMEOUT_MS).await;
                 }
+                let popup = self.maybe_follow_popup().await;
                 Ok(ActionOutcome {
                     detail: format!(
-                        "clicked [{element_id}] <{}>{}",
+                        "clicked [{element_id}] <{}>{}{}",
                         center.tag,
-                        if url_changed { " -> navigated" } else { "" }
+                        if url_changed { " -> navigated" } else { "" },
+                        popup_note(popup)
                     ),
                     mutated: true,
                     url_changed,
+                    tab_changed: popup.is_some(),
                 })
             }
             BrowserAction::ClickCoords { x, y } => {
@@ -420,10 +547,12 @@ impl BrowserSession {
                 if url_changed {
                     self.settle(LOAD_TIMEOUT_MS).await;
                 }
+                let popup = self.maybe_follow_popup().await;
                 Ok(ActionOutcome {
-                    detail: format!("clicked coords ({x:.0},{y:.0})"),
+                    detail: format!("clicked coords ({x:.0},{y:.0}){}", popup_note(popup)),
                     mutated: true,
                     url_changed,
+                    tab_changed: popup.is_some(),
                 })
             }
             BrowserAction::Type {
@@ -435,14 +564,14 @@ impl BrowserSession {
                 self.click_point(center.x, center.y).await?;
                 // Select existing content so insertText replaces it.
                 let _ = self
-                    .page
+                    .page()
                     .evaluate(format!(
                         "(()=>{{const el=document.querySelector('[data-ba-id=\"{element_id}\"]');if(el&&el.select)el.select();return true;}})()"
                     ))
                     .await;
 
                 let before = self.current_url().await;
-                self.page
+                self.page()
                     .execute(InsertTextParams::new(text.clone()))
                     .await
                     .context("Input.insertText")?;
@@ -456,7 +585,7 @@ impl BrowserSession {
                         "insertText did not stick; falling back to native value setter"
                     );
                     let expr = native_set_value_expr(*element_id, text);
-                    self.page
+                    self.page()
                         .evaluate(expr.as_str())
                         .await
                         .context("native setter fallback")?;
@@ -472,6 +601,11 @@ impl BrowserSession {
                         self.settle(LOAD_TIMEOUT_MS).await;
                     }
                 }
+                let popup = if *press_enter {
+                    self.maybe_follow_popup().await
+                } else {
+                    None
+                };
                 Ok(ActionOutcome {
                     detail: format!(
                         "typed {} chars into [{element_id}]{}",
@@ -480,6 +614,7 @@ impl BrowserSession {
                     ),
                     mutated: true,
                     url_changed,
+                    tab_changed: popup.is_some(),
                 })
             }
             BrowserAction::SelectOption { element_id, value } => {
@@ -490,6 +625,7 @@ impl BrowserSession {
                         detail: format!("selected \"{value}\" in [{element_id}]"),
                         mutated: true,
                         url_changed: false,
+                        tab_changed: false,
                     }),
                     Some(r) => bail!(
                         "select [{element_id}]: no option matched \"{value}\" (available: {})",
@@ -506,6 +642,7 @@ impl BrowserSession {
                     detail: format!("hovered [{element_id}]"),
                     mutated: false,
                     url_changed: false,
+                    tab_changed: false,
                 })
             }
             BrowserAction::PressKey { key } => {
@@ -517,10 +654,12 @@ impl BrowserSession {
                 if url_changed {
                     self.settle(LOAD_TIMEOUT_MS).await;
                 }
+                let popup = self.maybe_follow_popup().await;
                 Ok(ActionOutcome {
-                    detail: format!("pressed {key}"),
+                    detail: format!("pressed {key}{}", popup_note(popup)),
                     mutated: true,
                     url_changed,
+                    tab_changed: popup.is_some(),
                 })
             }
             BrowserAction::Scroll { delta_y } => {
@@ -533,12 +672,13 @@ impl BrowserSession {
                     .delta_y(*delta_y)
                     .build()
                     .map_err(|e| anyhow!("mouseWheel params: {e}"))?;
-                self.page.execute(params).await.context("mouseWheel")?;
+                self.page().execute(params).await.context("mouseWheel")?;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 Ok(ActionOutcome {
                     detail: format!("scrolled {delta_y:.0}px"),
                     mutated: true,
                     url_changed: false,
+                    tab_changed: false,
                 })
             }
             BrowserAction::Wait { ms } => {
@@ -547,6 +687,7 @@ impl BrowserSession {
                     detail: format!("waited {ms}ms"),
                     mutated: false,
                     url_changed: false,
+                    tab_changed: false,
                 })
             }
             BrowserAction::ReadText {
@@ -567,11 +708,12 @@ impl BrowserSession {
                     },
                     mutated: false,
                     url_changed: false,
+                    tab_changed: false,
                 })
             }
             BrowserAction::Back => {
                 let before = self.current_url().await;
-                self.page
+                self.page()
                     .evaluate("history.back(); 'ok'")
                     .await
                     .context("history.back()")?;
@@ -585,6 +727,55 @@ impl BrowserSession {
                     detail: format!("went back to {after}"),
                     mutated: true,
                     url_changed,
+                    tab_changed: false,
+                })
+            }
+            BrowserAction::NewTab { url } => {
+                let id = self.open_tab().await?;
+                let mut url_changed = false;
+                if let Some(url) = url {
+                    let page = self.page().clone();
+                    page.goto(url.as_str())
+                        .await
+                        .with_context(|| format!("opening {url} in a new tab"))?;
+                    self.settle(LOAD_TIMEOUT_MS).await;
+                    url_changed = true;
+                }
+                Ok(ActionOutcome {
+                    detail: format!("opened tab [{id}] -> {}", self.current_url().await),
+                    mutated: true,
+                    url_changed,
+                    tab_changed: true,
+                })
+            }
+            BrowserAction::SwitchTab { tab_id } => {
+                let switched = self.activate_tab(*tab_id).await?;
+                Ok(ActionOutcome {
+                    detail: format!(
+                        "{} tab [{tab_id}] -> {}",
+                        if switched { "switched to" } else { "already on" },
+                        self.current_url().await
+                    ),
+                    mutated: false,
+                    url_changed: false,
+                    tab_changed: switched,
+                })
+            }
+            BrowserAction::CloseTab { tab_id } => {
+                let id = tab_id.unwrap_or(self.active);
+                let switched = self.close_tab(id).await?;
+                Ok(ActionOutcome {
+                    detail: format!(
+                        "closed tab [{id}]{}",
+                        if switched {
+                            format!("; active is now [{}]", self.active)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    mutated: false,
+                    url_changed: false,
+                    tab_changed: switched,
                 })
             }
             BrowserAction::WriteLog { message } => {
@@ -593,6 +784,7 @@ impl BrowserSession {
                     detail: "logged".into(),
                     mutated: false,
                     url_changed: false,
+                    tab_changed: false,
                 })
             }
             BrowserAction::SaveErrorScreenshot { reason } => {
@@ -601,12 +793,14 @@ impl BrowserSession {
                     detail: format!("screenshot saved to {}", path.display()),
                     mutated: false,
                     url_changed: false,
+                    tab_changed: false,
                 })
             }
             BrowserAction::Finish { .. } => Ok(ActionOutcome {
                 detail: "finish".into(),
                 mutated: false,
                 url_changed: false,
+                tab_changed: false,
             }),
         }
     }
@@ -634,7 +828,7 @@ impl BrowserSession {
             None => {
                 // vision disabled (no screencast): fall back to one CDP capture
                 let bytes = self
-                    .page
+                    .page()
                     .screenshot(
                         chromiumoxide::page::ScreenshotParams::builder()
                             .format(
@@ -659,15 +853,18 @@ impl BrowserSession {
 
     pub async fn shutdown(&mut self) {
         // Stop the screencast so Chrome stops producing frames before teardown.
-        let _ = self
-            .page
-            .execute(chromiumoxide::cdp::browser_protocol::page::StopScreencastParams::default())
-            .await;
-        // Close the page/browser *while* the CDP handler is still alive,
+        self.stop_screencast().await;
+        // Close pages/browser *while* the CDP handler is still alive,
         // otherwise the close command is never answered.
         if self.connected {
-            if let Err(err) = self.page.clone().close().await {
-                debug!("closing attached tab failed: {err:#}");
+            // Attached mode: the browser belongs to the user. Only the tabs we
+            // opened are closed; theirs stay exactly as they were.
+            for tab in std::mem::take(&mut self.tabs) {
+                if tab.created_by_us {
+                    if let Err(err) = tab.page.close().await {
+                        debug!(tab = tab.id, "closing attached tab failed: {err:#}");
+                    }
+                }
             }
         } else if let Some(browser) = self.browser.as_mut() {
             if let Err(err) = browser.close().await {
@@ -682,13 +879,237 @@ impl BrowserSession {
         }
     }
 
+    // ---- tabs ------------------------------------------------------------
+
+    async fn open_tab(&mut self) -> Result<u32> {
+        let Some(browser) = self.browser.as_ref() else {
+            bail!("browser is gone, cannot open a tab");
+        };
+        let page = browser
+            .new_page("about:blank")
+            .await
+            .context("Target.createTarget")?;
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(TabHandle {
+            id,
+            target: page.target_id().clone(),
+            page,
+            url: "about:blank".into(),
+            title: String::new(),
+            created_by_us: true,
+        });
+        self.activate_tab(id).await?;
+        info!(tab = id, "opened new tab");
+        Ok(id)
+    }
+
+    /// Adopt every page we do not know yet (window.open, target=_blank, OAuth
+    /// popups). Returns the ids in creation order.
+    async fn adopt_new_pages(&mut self) -> Result<Vec<u32>> {
+        if !self.acted {
+            return Ok(Vec::new());
+        }
+        let Some(browser) = self.browser.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let pages = browser.pages().await.context("Target.getTargets")?;
+        let known: HashSet<TargetId> = self.tabs.iter().map(|t| t.target.clone()).collect();
+        let mut opened = Vec::new();
+        for page in pages {
+            let target = page.target_id().clone();
+            if known.contains(&target) || self.ignore_targets.contains(&target) {
+                continue;
+            }
+            let url = page.url().await.ok().flatten().unwrap_or_default();
+            if !is_adoptable(&url) {
+                // chrome://new-tab-page and friends: never an automation target,
+                // and Chrome's own startup tab must not hijack the session.
+                debug!(%url, "ignoring a non-web target");
+                continue;
+            }
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let title = page
+                .evaluate("document.title")
+                .await
+                .ok()
+                .and_then(|r| r.into_value::<String>().ok())
+                .unwrap_or_default();
+            info!(tab = id, %url, "adopted a new tab (popup/window.open)");
+            self.tabs.push(TabHandle {
+                id,
+                target,
+                page,
+                url,
+                title,
+                created_by_us: true,
+            });
+            opened.push(id);
+        }
+        Ok(opened)
+    }
+
+    /// Adopt + activate a popup if one appeared while the action ran.
+    async fn maybe_follow_popup(&mut self) -> Option<u32> {
+        let opened = match self.adopt_new_pages().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                debug!("could not reconcile tabs: {err:#}");
+                return None;
+            }
+        };
+        let id = *opened.last()?;
+        if let Err(err) = self.activate_tab(id).await {
+            warn!(tab = id, "activating a popup failed: {err:#}");
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Returns false when `id` was already the active tab.
+    async fn activate_tab(&mut self, id: u32) -> Result<bool> {
+        let idx = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == id)
+            .ok_or_else(|| anyhow!("tab [{id}] does not exist (open: {:?})", self.tab_ids()))?;
+        if self.active == id {
+            return Ok(false);
+        }
+        self.stop_screencast().await;
+        self.active = id;
+        let page = self.tabs[idx].page.clone();
+        let _ = page.bring_to_front().await;
+        // Element ids belong to the previous tab: drop them so a stale id can
+        // never resolve against the wrong document.
+        self.snapshot = DomSnapshot::default();
+        self.start_screencast().await?;
+        info!(tab = id, "active tab changed");
+        Ok(true)
+    }
+
+    /// Returns true when the active tab had to be switched to another one.
+    async fn close_tab(&mut self, id: u32) -> Result<bool> {
+        if self.tabs.len() <= 1 {
+            bail!("refusing to close the last open tab");
+        }
+        let idx = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == id)
+            .ok_or_else(|| anyhow!("tab [{id}] does not exist (open: {:?})", self.tab_ids()))?;
+        let was_active = id == self.active;
+        if was_active {
+            self.stop_screencast().await;
+        }
+        let tab = self.tabs.remove(idx);
+        if let Err(err) = tab.page.close().await {
+            debug!(tab = id, "closing tab failed: {err:#}");
+        }
+        if !was_active {
+            return Ok(false);
+        }
+        let next_idx = idx.saturating_sub(1).min(self.tabs.len() - 1);
+        let next = self.tabs[next_idx].id;
+        self.activate_tab(next).await?;
+        Ok(true)
+    }
+
+    // ---- screencast ------------------------------------------------------
+
+    /// Start screencast + vision timeline for the ACTIVE tab.
+    ///
+    /// The listener is registered before streaming starts: a static page only
+    /// emits a frame or two and anything sent before registration is lost
+    /// forever (no vision timeline, no error shot).
+    async fn start_screencast(&mut self) -> Result<()> {
+        let Some(pipeline) = self.vision.clone() else {
+            return Ok(());
+        };
+        // everyNthFrame stays at 1: with 3, a static page that only paints once
+        // or twice never produces a frame at all. API spam is already
+        // prevented by the 400ms throttle and the 3% pixel diff.
+        let params = StartScreencastParams::builder()
+            .format(StartScreencastFormat::Jpeg)
+            .quality(60i64)
+            .every_nth_frame(1i64)
+            .max_width(self.viewport.0 as i64)
+            .max_height(self.viewport.1 as i64)
+            .build();
+
+        let page = self.page().clone();
+        let tx = self.shot_tx.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<bool>();
+        let sc_page = page.clone();
+        let task = tokio::spawn(async move {
+            let mut events = match sc_page.event_listener::<EventScreencastFrame>().await {
+                Ok(stream) => {
+                    let _ = ready_tx.send(true);
+                    stream
+                }
+                Err(err) => {
+                    warn!("screencast listener failed: {err:#}");
+                    let _ = ready_tx.send(false);
+                    return;
+                }
+            };
+            while let Some(frame) = events.next().await {
+                let b64: &str = frame.data.as_ref();
+                let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok();
+                if let Some(bytes) = decoded {
+                    // 1. newest frame -> error-shot slot (0 ms latency)
+                    tx.send_replace(Some(bytes.clone()));
+                    // 2. ack immediately so Chrome keeps streaming
+                    if let Err(err) = sc_page
+                        .execute(ScreencastFrameAckParams::new(frame.session_id))
+                        .await
+                    {
+                        debug!("screencast ack failed: {err:#}");
+                    }
+                    // 3. throttle + pixel-diff + async vision call
+                    pipeline.submit(bytes);
+                } else {
+                    let _ = sc_page
+                        .execute(ScreencastFrameAckParams::new(frame.session_id))
+                        .await;
+                }
+            }
+            debug!("screencast stream ended");
+        });
+
+        if ready_rx.await.unwrap_or(false) {
+            page.execute(params).await.context("Page.startScreencast")?;
+        } else {
+            task.abort();
+            return Ok(());
+        }
+        self.screencast = Some(Screencast {
+            tab_id: self.active,
+            task,
+        });
+        Ok(())
+    }
+
+    async fn stop_screencast(&mut self) {
+        let Some(sc) = self.screencast.take() else {
+            return;
+        };
+        if let Some(tab) = self.tabs.iter().find(|tab| tab.id == sc.tab_id) {
+            let _ = tab.page.execute(StopScreencastParams::default()).await;
+        }
+        sc.task.abort();
+        // A frame from the other tab must never be used as an error shot.
+        self.shot_tx.send_replace(None);
+    }
+
     // ---- internals -------------------------------------------------------
 
     async fn settle(&self, max_ms: u64) {
         let start = std::time::Instant::now();
         loop {
             let ready = self
-                .page
+                .page()
                 .evaluate("document.readyState")
                 .await
                 .ok()
@@ -703,7 +1124,7 @@ impl BrowserSession {
     }
 
     async fn eval_json<T: DeserializeOwned>(&self, expr: &str) -> Result<Option<T>> {
-        let result = self.page.evaluate(expr).await.context("evaluate")?;
+        let result = self.page().evaluate(expr).await.context("evaluate")?;
         let value = result.value().cloned();
         match value {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -748,7 +1169,7 @@ impl BrowserSession {
             .y(y)
             .build()
             .map_err(|e| anyhow!("mouseMoved params: {e}"))?;
-        self.page.execute(params).await.context("Input.dispatchMouseEvent")?;
+        self.page().execute(params).await.context("Input.dispatchMouseEvent")?;
         Ok(())
     }
 
@@ -763,7 +1184,7 @@ impl BrowserSession {
             .click_count(1i64)
             .build()
             .map_err(|e| anyhow!("mousePressed params: {e}"))?;
-        self.page.execute(pressed).await.context("mousePressed")?;
+        self.page().execute(pressed).await.context("mousePressed")?;
         let released = DispatchMouseEventParams::builder()
             .r#type(DispatchMouseEventType::MouseReleased)
             .x(x)
@@ -773,7 +1194,7 @@ impl BrowserSession {
             .click_count(1i64)
             .build()
             .map_err(|e| anyhow!("mouseReleased params: {e}"))?;
-        self.page.execute(released).await.context("mouseReleased")?;
+        self.page().execute(released).await.context("mouseReleased")?;
         Ok(())
     }
 
@@ -790,10 +1211,10 @@ impl BrowserSession {
 
         if name == "Enter" {
             // rawKeyDown + char + keyUp is what actually submits forms
-            self.page
+            self.page()
                 .execute(base(DispatchKeyEventType::RawKeyDown).build().map_err(|e| anyhow!("{e}"))?)
                 .await?;
-            self.page
+            self.page()
                 .execute(
                     base(DispatchKeyEventType::Char)
                         .text("\r")
@@ -802,7 +1223,7 @@ impl BrowserSession {
                         .map_err(|e| anyhow!("{e}"))?,
                 )
                 .await?;
-            self.page
+            self.page()
                 .execute(base(DispatchKeyEventType::KeyUp).build().map_err(|e| anyhow!("{e}"))?)
                 .await?;
         } else {
@@ -817,8 +1238,8 @@ impl BrowserSession {
                     .build()
                     .map_err(|e| anyhow!("{e}"))?
             };
-            self.page.execute(down).await?;
-            self.page
+            self.page().execute(down).await?;
+            self.page()
                 .execute(base(DispatchKeyEventType::KeyUp).build().map_err(|e| anyhow!("{e}"))?)
                 .await?;
         }
