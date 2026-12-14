@@ -1,0 +1,514 @@
+//! One browser observation: url, tabs and the accessibility tree, possibly
+//! delivered as a delta against the previous tree.
+
+use anyhow::{bail, Result};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TreeDelta {
+    /// The tree is byte-identical to the previous one.
+    Unchanged,
+    /// Replace `delete_count` lines at `start_line` (0-based) with `lines`.
+    Hunk {
+        start_line: usize,
+        delete_count: usize,
+        lines: Vec<String>,
+    },
+    /// Whole tree, no previous state needed.
+    Full(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    /// Stable daemon id such as `t1`.
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observation {
+    pub url: String,
+    pub title: String,
+    pub tabs: Vec<TabInfo>,
+    pub delta: TreeDelta,
+    /// Full tree after applying the delta; what the model is shown.
+    pub tree: Vec<String>,
+    /// Something worth logging but not worth failing over.
+    pub note: Option<String>,
+}
+
+impl Observation {
+    /// Read a snapshot response (`data` from `snapshot`, optionally merged with
+    /// `tab_list` fields) and reconstruct the full tree from `previous`.
+    pub fn parse(data: &Value, previous: &[String], force_full: bool) -> Result<Self> {
+        let snapshot = data
+            .get("snapshot")
+            .ok_or_else(|| anyhow::anyhow!("snapshot response has no `snapshot` field"))?;
+        let delta = parse_delta(snapshot, force_full)?;
+        let tree = apply(previous, &delta)?;
+
+        let url = text_field(data, "url")
+            .or_else(|| text_field(data, "origin"))
+            .unwrap_or_default();
+        let title = text_field(data, "title").unwrap_or_default();
+        let tabs = parse_tabs(data);
+
+        let mut notes = Vec::new();
+        if url.is_empty() {
+            notes.push("url not in snapshot response");
+        }
+        if tabs.is_empty() {
+            notes.push("tabs not in snapshot response");
+        }
+
+        Ok(Self {
+            url,
+            title,
+            tabs,
+            delta,
+            tree,
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
+        })
+    }
+
+    /// Prompt block for this observation; `previous_prompt_step` is the 1-based
+    /// step whose tree the model last saw.
+    pub fn render_for_prompt(&self, previous_prompt_step: Option<usize>) -> String {
+        let step = previous_prompt_step
+            .map(|step| format!("step {step}"))
+            .unwrap_or_else(|| "the previous step".to_string());
+        let mut out = String::new();
+        out.push_str(&format!("URL: {}\n", if self.url.is_empty() { "?" } else { &self.url }));
+        if !self.title.is_empty() {
+            out.push_str(&format!("TITLE: {}\n", self.title));
+        }
+        if !self.tabs.is_empty() {
+            out.push_str("TABS:\n");
+            for tab in &self.tabs {
+                let mark = if tab.active { '*' } else { ' ' };
+                out.push_str(&format!("  {mark} [{}] {} — {}\n", tab.id, tab.title, tab.url));
+            }
+        }
+        if let Some(note) = &self.note {
+            out.push_str(&format!("NOTE: {note}\n"));
+        }
+        if self.tree.is_empty() {
+            out.push_str(
+                "DOM: this page exposes no interactive elements (the accessibility tree is empty); \
+                 use `read` for its text or `eval` for a script.\n",
+            );
+            return out;
+        }
+        match &self.delta {
+            TreeDelta::Unchanged => out.push_str(&format!(
+                "DOM: unchanged since {step}; refs are still valid.\n"
+            )),
+            TreeDelta::Full(lines) => {
+                out.push_str(&format!("DOM ({} lines):\n", lines.len()));
+                for line in lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            TreeDelta::Hunk {
+                start_line,
+                delete_count,
+                lines,
+            } => {
+                out.push_str(&format!(
+                    "DOM CHANGE since {step}: at line {start_line} (0-based) replace {delete_count} \
+                     line(s) with {} line(s):\n",
+                    lines.len()
+                ));
+                for line in lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "All other lines are as shown in {step}; their refs are still valid.\n"
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// A tree a caller can carry between steps; `apply` is the only way it grows.
+pub fn apply(previous: &[String], delta: &TreeDelta) -> Result<Vec<String>> {
+    match delta {
+        TreeDelta::Unchanged => Ok(previous.to_vec()),
+        TreeDelta::Full(lines) => Ok(lines.clone()),
+        TreeDelta::Hunk {
+            start_line,
+            delete_count,
+            lines,
+        } => {
+            if *start_line > previous.len() {
+                bail!(
+                    "delta starts at line {start_line} but the cached tree has {} line(s); \
+                     ask for a full snapshot",
+                    previous.len()
+                );
+            }
+            if *delete_count > previous.len() - start_line {
+                bail!(
+                    "delta deletes {delete_count} line(s) from line {start_line} but only {} \
+                     line(s) remain; ask for a full snapshot",
+                    previous.len() - start_line
+                );
+            }
+            let mut out = Vec::with_capacity(previous.len() - delete_count + lines.len());
+            out.extend_from_slice(&previous[..*start_line]);
+            out.extend(lines.iter().cloned());
+            out.extend_from_slice(&previous[*start_line + delete_count..]);
+            Ok(out)
+        }
+    }
+}
+
+fn text_field(data: &Value, key: &str) -> Option<String> {
+    data.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn lines_of(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+/// `data.snapshot` is a string for a plain snapshot and an object for a delta
+/// one; see `docs/wire.md`.
+fn parse_delta(snapshot: &Value, force_full: bool) -> Result<TreeDelta> {
+    match snapshot {
+        Value::String(text) => Ok(TreeDelta::Full(lines_of(text))),
+        Value::Object(map) => {
+            let kind = map.get("kind").and_then(Value::as_str).unwrap_or("full");
+            if force_full && kind != "full" {
+                bail!(
+                    "a full tree was requested but the daemon answered `{kind}`; \
+                     take another snapshot"
+                );
+            }
+            match kind {
+                "full" => {
+                    let tree = map
+                        .get("tree")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("full delta snapshot has no `tree`"))?;
+                    Ok(TreeDelta::Full(lines_of(tree)))
+                }
+                "unchanged" => Ok(TreeDelta::Unchanged),
+                "delta" => {
+                    let change = map.get("treeChange").ok_or_else(|| {
+                        anyhow::anyhow!("delta snapshot has no `treeChange`")
+                    })?;
+                    let start_line = change
+                        .get("startLine")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| anyhow::anyhow!("treeChange has no `startLine`"))?
+                        as usize;
+                    let delete_count = change
+                        .get("deleteCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default() as usize;
+                    let lines = match change.get("lines") {
+                        Some(Value::String(text)) => lines_of(text),
+                        Some(Value::Array(items)) if items.is_empty() => Vec::new(),
+                        Some(Value::Array(_)) => bail!("treeChange lines must be a string"),
+                        _ => Vec::new(),
+                    };
+                    Ok(TreeDelta::Hunk {
+                        start_line,
+                        delete_count,
+                        lines,
+                    })
+                }
+                other => bail!("unknown snapshot delta kind `{other}`"),
+            }
+        }
+        other => bail!("snapshot field has an unexpected shape: {other}"),
+    }
+}
+
+fn parse_tabs(data: &Value) -> Vec<TabInfo> {
+    let Some(items) = data.get("tabs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|tab| {
+            Some(TabInfo {
+                id: tab.get("tabId").and_then(Value::as_str)?.to_string(),
+                title: tab
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                url: tab
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                active: tab.get("active").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn prev_fixture() -> Vec<String> {
+        vec![
+            "- link \"A\" [ref=e1]".to_string(),
+            "- link \"B\" [ref=e2]".to_string(),
+        ]
+    }
+
+    fn tabs_fixture() -> Vec<TabInfo> {
+        vec![
+            TabInfo {
+                id: "t1".to_string(),
+                title: "Example".to_string(),
+                url: "https://example.com".to_string(),
+                active: true,
+            },
+            TabInfo {
+                id: "t2".to_string(),
+                title: "Docs".to_string(),
+                url: "https://docs.test/x".to_string(),
+                active: false,
+            },
+        ]
+    }
+
+    fn obs_with(delta: TreeDelta, tree: Vec<String>) -> Observation {
+        Observation {
+            url: "https://example.com".to_string(),
+            title: "Example".to_string(),
+            tabs: tabs_fixture(),
+            delta,
+            tree,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn applies_a_hunk_to_the_previous_tree() {
+        let delta = TreeDelta::Hunk {
+            start_line: 1,
+            delete_count: 1,
+            lines: vec!["- link \"C\" [ref=e3]".to_string()],
+        };
+        assert_eq!(
+            apply(&prev_fixture(), &delta).unwrap(),
+            vec![
+                "- link \"A\" [ref=e1]".to_string(),
+                "- link \"C\" [ref=e3]".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn unchanged_keeps_the_previous_tree() {
+        assert_eq!(
+            apply(&prev_fixture(), &TreeDelta::Unchanged).unwrap(),
+            prev_fixture()
+        );
+    }
+
+    #[test]
+    fn a_hunk_can_insert_lines() {
+        let delta = TreeDelta::Hunk {
+            start_line: 2,
+            delete_count: 0,
+            lines: vec!["- button \"Go\" [ref=e7]".to_string()],
+        };
+        assert_eq!(
+            apply(&prev_fixture(), &delta).unwrap(),
+            vec![
+                "- link \"A\" [ref=e1]".to_string(),
+                "- link \"B\" [ref=e2]".to_string(),
+                "- button \"Go\" [ref=e7]".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn out_of_range_hunk_is_an_error_not_a_silent_corruption() {
+        let delta = TreeDelta::Hunk {
+            start_line: 9,
+            delete_count: 0,
+            lines: vec!["x".to_string()],
+        };
+        assert!(apply(&prev_fixture(), &delta).is_err());
+        let delta = TreeDelta::Hunk {
+            start_line: 0,
+            delete_count: 5,
+            lines: vec![],
+        };
+        assert!(apply(&prev_fixture(), &delta).is_err());
+        let parsed = Observation::parse(
+            &json!({"treeChange": {"startLine": 9, "deleteCount": 0, "lines": ["x"]}}),
+            &prev_fixture(),
+            false,
+        );
+        assert!(parsed.is_err(), "parse must not swallow a bad hunk");
+    }
+
+    #[test]
+    fn parses_a_plain_tree_from_a_non_delta_snapshot() {
+        let obs = Observation::parse(
+            &json!({
+                "url": "https://example.com/",
+                "title": "Example",
+                "snapshot": "- link \"A\" [ref=e1]\n- link \"B\" [ref=e2]\n",
+                "tabs": [{"tabId": "t1", "title": "Example", "url": "https://example.com/", "active": true}]
+            }),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(obs.delta, TreeDelta::Full(prev_fixture()));
+        assert_eq!(obs.tree, prev_fixture());
+        assert_eq!(obs.url, "https://example.com/");
+        assert_eq!(obs.tabs.len(), 1);
+        assert!(obs.note.is_none(), "{:?}", obs.note);
+    }
+
+    #[test]
+    fn parses_a_delta_full_tree() {
+        let obs = Observation::parse(
+            &json!({"snapshot": {"kind": "full", "revision": 1, "tree": "- link \"A\" [ref=e1]"}}),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(obs.delta, TreeDelta::Full(vec!["- link \"A\" [ref=e1]".to_string()]));
+    }
+
+    #[test]
+    fn parses_unchanged_against_the_previous_tree() {
+        let obs = Observation::parse(
+            &json!({"snapshot": {"kind": "unchanged", "baseRevision": 1, "revision": 2}}),
+            &prev_fixture(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(obs.delta, TreeDelta::Unchanged);
+        assert_eq!(obs.tree, prev_fixture());
+    }
+
+    #[test]
+    fn parses_a_hunk_delta_and_applies_it() {
+        let obs = Observation::parse(
+            &json!({"snapshot": {"kind": "delta", "baseRevision": 1, "revision": 2,
+                "treeChange": {"startLine": 1, "deleteCount": 1, "lines": "- link \"C\" [ref=e3]"}}}),
+            &prev_fixture(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            obs.tree,
+            vec![
+                "- link \"A\" [ref=e1]".to_string(),
+                "- link \"C\" [ref=e3]".to_string()
+            ]
+        );
+        assert!(matches!(obs.delta, TreeDelta::Hunk { .. }));
+    }
+
+    #[test]
+    fn force_full_rejects_a_delta_instead_of_guessing() {
+        let err = Observation::parse(
+            &json!({"snapshot": {"kind": "unchanged", "baseRevision": 1, "revision": 2}}),
+            &prev_fixture(),
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("full"), "{err:#}");
+    }
+
+    #[test]
+    fn a_snapshot_without_a_tree_is_an_error() {
+        let err = Observation::parse(&json!({"url": "https://x/"}), &[], false).unwrap_err();
+        assert!(format!("{err:#}").contains("snapshot"), "{err:#}");
+    }
+
+    #[test]
+    fn missing_url_and_tabs_become_a_note_not_an_error() {
+        let obs = Observation::parse(&json!({"snapshot": "- link \"A\" [ref=e1]"}), &[], false)
+            .unwrap();
+        assert!(obs.note.as_deref().unwrap_or("").contains("url"));
+        assert!(obs.tabs.is_empty());
+    }
+
+    #[test]
+    fn unchanged_tree_tells_the_model_refs_are_still_valid() {
+        let obs = obs_with(TreeDelta::Unchanged, vec!["- link [ref=e1]".to_string()]);
+        let text = obs.render_for_prompt(Some(4));
+        assert!(text.contains("unchanged since step 4"), "{text}");
+        assert!(text.contains("refs are still valid"), "{text}");
+        assert!(!text.contains("DOM ("), "{text}");
+    }
+
+    #[test]
+    fn empty_tree_is_explained_instead_of_rendered_as_nothing() {
+        let obs = obs_with(TreeDelta::Full(vec![]), vec![]);
+        let text = obs.render_for_prompt(None);
+        assert!(text.contains("no interactive elements"), "{text}");
+        assert!(text.contains("use `read`"), "{text}");
+    }
+
+    #[test]
+    fn tabs_block_marks_the_active_tab() {
+        let text = obs_with(TreeDelta::Unchanged, prev_fixture()).render_for_prompt(Some(1));
+        assert!(text.contains("* [t1] Example"), "active tab must be starred: {text}");
+        assert!(text.contains("  [t2] Docs"), "{text}");
+    }
+
+    #[test]
+    fn full_tree_is_rendered_with_its_line_count() {
+        let text = obs_with(TreeDelta::Full(prev_fixture()), prev_fixture()).render_for_prompt(None);
+        assert!(text.contains("DOM (2 lines)"), "{text}");
+        assert!(text.contains("- link \"B\" [ref=e2]"), "{text}");
+    }
+
+    #[test]
+    fn hunk_render_says_the_rest_is_unchanged() {
+        let obs = obs_with(
+            TreeDelta::Hunk {
+                start_line: 1,
+                delete_count: 1,
+                lines: vec!["- link \"C\" [ref=e3]".to_string()],
+            },
+            vec![
+                "- link \"A\" [ref=e1]".to_string(),
+                "- link \"C\" [ref=e3]".to_string(),
+            ],
+        );
+        let text = obs.render_for_prompt(Some(3));
+        assert!(text.contains("DOM CHANGE since step 3"), "{text}");
+        assert!(text.contains("line 1"), "{text}");
+        assert!(text.contains("- link \"C\" [ref=e3]"), "{text}");
+        assert!(text.contains("still valid"), "{text}");
+    }
+
+    #[test]
+    fn a_note_is_surfaced_in_the_rendered_block() {
+        let mut obs = obs_with(TreeDelta::Unchanged, prev_fixture());
+        obs.note = Some("url/tabs not in snapshot response".to_string());
+        let text = obs.render_for_prompt(Some(1));
+        assert!(text.contains("NOTE: url/tabs"), "{text}");
+    }
+}
