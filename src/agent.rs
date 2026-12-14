@@ -1,0 +1,613 @@
+//! The step loop: observe, ask the brain, run the actions safely.
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use tracing::{debug, info, warn};
+
+use crate::config::Config;
+use crate::llm::{parse_action_list, validate_actions, Action, LlmClient};
+use crate::observation::{collect_refs, Observation};
+
+/// Leaves room for a thought plus a handful of actions.
+const MAX_TOKENS: u32 = 1200;
+
+/// What one executed action did, in terms of whether the cached tree still
+/// describes the page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// One line for the model, e.g. `click @e3 ok` or the daemon error.
+    pub detail: String,
+    /// The page navigated: the next tree must be full.
+    pub url_changed: bool,
+    /// Tabs switched/closed/opened, or the tab is gone: the next tree must be
+    /// full.
+    pub tab_changed: bool,
+    pub failed: bool,
+}
+
+impl Outcome {
+    /// Map one daemon reply for `action` onto what the loop needs to know.
+    pub fn from_reply(action: &str, reply: crate::daemon::DaemonReply) -> Self {
+        if reply.success {
+            return Self {
+                detail: format!("{action} ok"),
+                url_changed: matches!(action, "navigate" | "back" | "reload"),
+                tab_changed: matches!(action, "tab_new" | "tab_switch" | "tab_close"),
+                failed: false,
+            };
+        }
+        let error = reply.error_text();
+        let code = reply.code.as_deref().unwrap_or_default();
+        let lower = error.to_lowercase();
+        Self {
+            detail: format!("{action} failed: {error}"),
+            url_changed: false,
+            // `tab_gone` and a stale ref both mean the cached tree describes a
+            // page that is no longer there.
+            tab_changed: code == "tab_gone"
+                || lower.contains("tab_gone")
+                || lower.contains("no longer loaded")
+                || lower.contains("stale"),
+            failed: true,
+        }
+    }
+}
+
+/// The browser side of the loop, small enough for tests to fake.
+#[async_trait::async_trait]
+pub trait Driver: Send {
+    /// Current page: url, tabs and tree (delta applied when possible).
+    async fn observe(&mut self, force_full: bool) -> Result<Observation>;
+    async fn act(&mut self, action: &Action) -> Result<Outcome>;
+    /// Screenshot analysed by the eyes model; text back, image dropped.
+    async fn look(&mut self, question: &str) -> Result<String>;
+}
+
+pub async fn run_agent(
+    cfg: Config,
+    mut driver: Box<dyn Driver>,
+    brain: LlmClient,
+) -> Result<String> {
+    let mut messages: Vec<Value> = vec![json!({
+        "role": "system",
+        "content": crate::prompt::system_prompt(),
+    })];
+    // The first dump is always full; afterwards the daemon delta is applied to
+    // the cached tree unless a navigation made the baseline invalid.
+    let mut force_full = true;
+    let mut last_tree_step: Option<usize> = None;
+    let mut results: Vec<String> = Vec::new();
+
+    for step in 1..=cfg.max_steps {
+        let observation = driver
+            .observe(force_full)
+            .await
+            .with_context(|| format!("step {step}: observing the page"))?;
+        force_full = false;
+        info!(
+            step,
+            url = %observation.url,
+            tabs = observation.tabs.len(),
+            lines = observation.tree.len(),
+            note = ?observation.note,
+            "observation"
+        );
+        if let Some(note) = &observation.note {
+            warn!(step, note, "snapshot response was incomplete");
+        }
+
+        let prompt = crate::prompt::build_user_prompt(
+            step,
+            &observation,
+            last_tree_step,
+            &results,
+        );
+        results.clear();
+        debug!(step, chars = prompt.len(), "step prompt");
+        messages.push(json!({"role": "user", "content": prompt}));
+
+        let actions = request_actions(&brain, &mut messages, &observation, step).await?;
+        last_tree_step = Some(step);
+
+        for action in &actions {
+            match action {
+                Action::Finish { final_answer } => return Ok(final_answer.trim().to_string()),
+                Action::Snapshot { .. } => {
+                    // Nothing after this in the batch can use refs the model
+                    // has not seen yet.
+                    debug!(step, "model asked for a full snapshot");
+                    force_full = true;
+                    break;
+                }
+                Action::Look { question } => match driver.look(question).await {
+                    Ok(text) => {
+                        info!(step, chars = text.len(), "look answered");
+                        results.push(format!("look({question}) -> {text}"));
+                    }
+                    Err(err) => {
+                        warn!(step, error = %format!("{err:#}"), "look failed");
+                        results.push(format!("look({question}) failed: {err:#}"));
+                    }
+                },
+                other => {
+                    let outcome = driver
+                        .act(other)
+                        .await
+                        .with_context(|| format!("step {step}: running an action"))?;
+                    info!(step, detail = %outcome.detail, "action");
+                    results.push(outcome.detail.clone());
+                    if outcome.url_changed || outcome.tab_changed {
+                        force_full = true;
+                    }
+                    if outcome.failed || outcome.url_changed || outcome.tab_changed {
+                        debug!(step, "batch stopped early");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    bail!(
+        "hit the step limit (--max-steps {}) without a finish action",
+        cfg.max_steps
+    )
+}
+
+/// Ask the brain for actions, allowing exactly one repair round when the reply
+/// is not JSON or asks for something unsafe.
+async fn request_actions(
+    brain: &LlmClient,
+    messages: &mut Vec<Value>,
+    observation: &Observation,
+    step: usize,
+) -> Result<Vec<Action>> {
+    let refs = collect_refs(&observation.tree);
+    let tab_ids: HashSet<String> = observation.tabs.iter().map(|tab| tab.id.clone()).collect();
+    let mut last_problem = String::from("the model never replied");
+
+    for attempt in 0..2 {
+        let (content, stats) = brain
+            .chat_json(messages, MAX_TOKENS)
+            .await
+            .with_context(|| format!("step {step}: asking the brain (attempt {})", attempt + 1))?;
+        info!(
+            step,
+            model = brain.model(),
+            latency_ms = stats.latency.as_millis() as u64,
+            prompt_tokens = stats.prompt_tokens,
+            completion_tokens = stats.completion_tokens,
+            "brain reply"
+        );
+        messages.push(json!({"role": "assistant", "content": content}));
+
+        let actions = match parse_action_list(&content) {
+            Ok(actions) => actions,
+            Err(err) => {
+                last_problem = format!("{err:#}");
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "Your reply could not be used: {last_problem}\n\
+                         Reply again with exactly one JSON object and nothing else."
+                    ),
+                }));
+                continue;
+            }
+        };
+
+        let problems = validate_actions(&actions, &refs, &tab_ids);
+        if problems.is_empty() {
+            return Ok(actions);
+        }
+        last_problem = problems.join("; ");
+        warn!(step, problems = %last_problem, "actions rejected before running");
+        messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "These actions cannot run as written:\n- {}\n\
+                 Fix exactly these problems and reply with the JSON object again. \
+                 Only refs listed in the page above exist.",
+                problems.join("\n- ")
+            ),
+        }));
+    }
+
+    bail!("the model did not produce a runnable action list after one retry: {last_problem}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LlmEndpoint;
+    use crate::daemon::DaemonReply;
+    use crate::observation::{TabInfo, TreeDelta};
+    use crate::testutil::ChatServer;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // ---------- fake browser ----------
+
+    #[derive(Default)]
+    struct FakeState {
+        calls: Vec<String>,
+        observes: Vec<bool>,
+        looks: Vec<String>,
+        fail_on: HashMap<String, String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeDriver {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl FakeDriver {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn fail_on(self, action: &str, error: &str) -> Self {
+            self.state
+                .lock()
+                .unwrap()
+                .fail_on
+                .insert(action.to_string(), error.to_string());
+            self
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.state.lock().unwrap().calls.clone()
+        }
+
+        fn observes(&self) -> Vec<bool> {
+            self.state.lock().unwrap().observes.clone()
+        }
+
+        fn looks(&self) -> Vec<String> {
+            self.state.lock().unwrap().looks.clone()
+        }
+    }
+
+    fn sample_observation() -> Observation {
+        Observation {
+            url: "https://example.com/".to_string(),
+            title: "Example".to_string(),
+            tabs: vec![TabInfo {
+                id: "t1".to_string(),
+                title: "Example".to_string(),
+                url: "https://example.com/".to_string(),
+                active: true,
+            }],
+            delta: TreeDelta::Full(vec![
+                "- link \"A\" [ref=e1]".to_string(),
+                "- link \"B\" [ref=e2]".to_string(),
+            ]),
+            tree: vec![
+                "- link \"A\" [ref=e1]".to_string(),
+                "- link \"B\" [ref=e2]".to_string(),
+            ],
+            note: None,
+        }
+    }
+
+    fn action_name(action: &Action) -> &'static str {
+        match action {
+            Action::Navigate { .. } => "navigate",
+            Action::Snapshot { .. } => "snapshot",
+            Action::Click { .. } => "click",
+            Action::Fill { .. } => "fill",
+            Action::TypeText { .. } => "type",
+            Action::Press { .. } => "press",
+            Action::Select { .. } => "select",
+            Action::Scroll { .. } => "scroll",
+            Action::Back => "back",
+            Action::Wait { .. } => "wait",
+            Action::Read { .. } => "read",
+            Action::Eval { .. } => "eval",
+            Action::TabNew { .. } => "tab_new",
+            Action::TabList => "tab_list",
+            Action::TabSwitch { .. } => "tab_switch",
+            Action::TabClose { .. } => "tab_close",
+            Action::Look { .. } => "look",
+            Action::Finish { .. } => "finish",
+        }
+    }
+
+    fn action_arg(action: &Action) -> String {
+        match action {
+            Action::Click { element }
+            | Action::Fill { element, .. }
+            | Action::TypeText { element, .. }
+            | Action::Select { element, .. } => element.clone(),
+            Action::Navigate { url } => url.clone(),
+            Action::Press { key } => key.clone(),
+            Action::Eval { script } => script.clone(),
+            Action::TabSwitch { tab_id } | Action::TabClose { tab_id: Some(tab_id) } => {
+                tab_id.clone()
+            }
+            _ => String::new(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for FakeDriver {
+        async fn observe(&mut self, force_full: bool) -> Result<Observation> {
+            self.state.lock().unwrap().observes.push(force_full);
+            Ok(sample_observation())
+        }
+
+        async fn act(&mut self, action: &Action) -> Result<Outcome> {
+            let name = action_name(action);
+            let mut state = self.state.lock().unwrap();
+            state.calls.push(format!("{name}:{}", action_arg(action)));
+            if let Some(error) = state.fail_on.get(name).cloned() {
+                let code = (error == "tab_gone").then(|| "tab_gone".to_string());
+                return Ok(Outcome::from_reply(
+                    name,
+                    DaemonReply {
+                        success: false,
+                        error: Some(error),
+                        code,
+                        ..DaemonReply::default()
+                    },
+                ));
+            }
+            Ok(Outcome {
+                detail: format!("{name} ok"),
+                url_changed: name == "navigate",
+                tab_changed: false,
+                failed: false,
+            })
+        }
+
+        async fn look(&mut self, question: &str) -> Result<String> {
+            self.state.lock().unwrap().looks.push(question.to_string());
+            Ok("a blue button".to_string())
+        }
+    }
+
+    // ---------- helpers ----------
+
+    fn cfg(max_steps: usize) -> Config {
+        let endpoint = LlmEndpoint {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: "sk-test".to_string(),
+            model: "test-model".to_string(),
+        };
+        Config {
+            prompt: "test".to_string(),
+            max_steps,
+            timeout: Duration::from_secs(30),
+            headed: false,
+            look_enabled: true,
+            log_file: None,
+            session: "test".to_string(),
+            browser_bin: PathBuf::from("/bin/true"),
+            chrome: PathBuf::from("/bin/true"),
+            brain: endpoint.clone(),
+            eyes: endpoint,
+            screenshot_dir: PathBuf::from("/tmp"),
+        }
+    }
+
+    fn brain(server: &ChatServer) -> LlmClient {
+        LlmClient::new(LlmEndpoint {
+            base_url: server.base_url.clone(),
+            api_key: "sk-test".to_string(),
+            model: "test-model".to_string(),
+        })
+        .unwrap()
+    }
+
+    fn reply(actions: &str) -> String {
+        format!("{{\"thought\":\"t\",\"actions\":[{actions}]}}")
+    }
+
+    fn finish(answer: &str) -> String {
+        reply(&format!("{{\"action\":\"finish\",\"final_answer\":\"{answer}\"}}"))
+    }
+
+    fn click(element: &str) -> String {
+        format!("{{\"action\":\"click\",\"ref\":\"{element}\"}}")
+    }
+
+    // ---------- tests ----------
+
+    #[tokio::test]
+    async fn finishes_with_the_answer_only() {
+        let server = ChatServer::start(vec![finish("42")]).await;
+        let driver = FakeDriver::new();
+        let answer = run_agent(cfg(1), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(answer, "42");
+        assert!(driver.calls().is_empty(), "finish must not touch the browser");
+    }
+
+    #[tokio::test]
+    async fn a_failed_action_stops_the_batch_and_reports_it() {
+        let server = ChatServer::start(vec![
+            reply(&format!("{},{}", click("@e1"), click("@e2"))),
+            finish("done"),
+        ])
+        .await;
+        let driver = FakeDriver::new().fail_on("click", "element is covered by another element");
+        let answer = run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(answer, "done");
+        assert_eq!(driver.calls(), vec!["click:@e1"], "@e2 must never run");
+        let second = server.request(1).unwrap();
+        let text = second.to_string();
+        assert!(text.contains("covered"), "the failure must reach the model: {text}");
+        assert!(
+            driver.observes() == vec![true, false],
+            "a failed click does not change pages: {:?}",
+            driver.observes()
+        );
+    }
+
+    #[tokio::test]
+    async fn tab_gone_aborts_the_batch_and_forces_a_full_snapshot() {
+        let server = ChatServer::start(vec![
+            reply(&format!("{},{}", click("@e1"), click("@e2"))),
+            finish("done"),
+        ])
+        .await;
+        let driver = FakeDriver::new().fail_on("click", "tab_gone");
+        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(driver.calls(), vec!["click:@e1"]);
+        assert_eq!(
+            driver.observes(),
+            vec![true, true],
+            "a lost tab invalidates the cached tree"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_navigation_forces_the_next_snapshot_to_be_full() {
+        let server = ChatServer::start(vec![
+            reply("{\"action\":\"navigate\",\"url\":\"https://other.test/\"}"),
+            finish("done"),
+        ])
+        .await;
+        let driver = FakeDriver::new();
+        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(driver.observes(), vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn one_bad_json_reply_gets_exactly_one_retry() {
+        let server = ChatServer::start(vec!["not json at all".to_string(), finish("ok")]).await;
+        let answer = run_agent(cfg(1), Box::new(FakeDriver::new()), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(answer, "ok");
+        assert_eq!(server.calls(), 2, "one retry, not more");
+    }
+
+    #[tokio::test]
+    async fn two_bad_json_replies_fail_the_run() {
+        let server = ChatServer::start(vec!["nope".to_string(), "still nope".to_string()]).await;
+        let err = run_agent(cfg(1), Box::new(FakeDriver::new()), brain(&server))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("JSON"), "{err:#}");
+        assert_eq!(server.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_ref_is_sent_back_to_the_model_instead_of_being_clicked() {
+        let server = ChatServer::start(vec![
+            reply(&click("@e9")),
+            finish("fixed"),
+        ])
+        .await;
+        let driver = FakeDriver::new();
+        let answer = run_agent(cfg(1), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(answer, "fixed");
+        assert!(driver.calls().is_empty(), "an unknown ref must not reach the browser");
+        let second = server.request(1).unwrap().to_string();
+        assert!(second.contains("@e9"), "the model must see which ref was wrong: {second}");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_action_skips_the_rest_of_the_batch() {
+        let server = ChatServer::start(vec![
+            reply(&format!(
+                "{},{}",
+                "{\"action\":\"snapshot\",\"full\":true}",
+                click("@e1")
+            )),
+            finish("done"),
+        ])
+        .await;
+        let driver = FakeDriver::new();
+        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap();
+        assert!(driver.calls().is_empty(), "the click after snapshot must be dropped");
+        assert_eq!(driver.observes(), vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn look_runs_and_its_text_reaches_the_next_prompt() {
+        let server = ChatServer::start(vec![
+            reply("{\"action\":\"look\",\"question\":\"what colour is the button?\"}"),
+            finish("blue"),
+        ])
+        .await;
+        let driver = FakeDriver::new();
+        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(driver.looks(), vec!["what colour is the button?"]);
+        let second = server.request(1).unwrap().to_string();
+        assert!(second.contains("a blue button"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn hitting_the_step_limit_is_an_error_with_an_empty_answer() {
+        let server = ChatServer::start(vec![reply("{\"action\":\"back\"}")]).await;
+        let driver = FakeDriver::new();
+        let err = run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("step limit"), "{err:#}");
+        assert_eq!(driver.calls().len(), 2);
+    }
+
+    // ---------- outcome mapping ----------
+
+    #[test]
+    fn daemon_codes_map_to_agent_flags() {
+        let outcome = Outcome::from_reply(
+            "click",
+            DaemonReply {
+                success: false,
+                error: Some("tab gone".to_string()),
+                code: Some("tab_gone".to_string()),
+                ..DaemonReply::default()
+            },
+        );
+        assert!(outcome.failed && outcome.tab_changed);
+    }
+
+    #[test]
+    fn a_stale_ref_also_invalidates_the_cached_tree() {
+        let outcome = Outcome::from_reply(
+            "click",
+            DaemonReply {
+                success: false,
+                error: Some(
+                    "Ref @e1 is from a document that is no longer loaded (the page navigated or the frame was removed)"
+                        .to_string(),
+                ),
+                ..DaemonReply::default()
+            },
+        );
+        assert!(outcome.failed && outcome.tab_changed, "{outcome:?}");
+    }
+
+    #[test]
+    fn a_successful_navigate_marks_the_url_as_changed() {
+        let outcome = Outcome::from_reply(
+            "navigate",
+            DaemonReply {
+                success: true,
+                data: Some(serde_json::json!({"url": "https://x/", "lifecycle": {}})),
+                ..DaemonReply::default()
+            },
+        );
+        assert!(!outcome.failed && outcome.url_changed, "{outcome:?}");
+    }
+}

@@ -135,6 +135,21 @@ impl Observation {
     }
 }
 
+/// Every `[ref=eN]` in the tree, without the `@` the model writes.
+pub fn collect_refs(tree: &[String]) -> std::collections::HashSet<String> {
+    let mut refs = std::collections::HashSet::new();
+    for line in tree {
+        let mut rest = line.as_str();
+        while let Some(start) = rest.find("[ref=") {
+            rest = &rest[start + 5..];
+            let Some(end) = rest.find(']') else { break };
+            refs.insert(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+    }
+    refs
+}
+
 /// A tree a caller can carry between steps; `apply` is the only way it grows.
 pub fn apply(previous: &[String], delta: &TreeDelta) -> Result<Vec<String>> {
     match delta {
@@ -502,6 +517,19 @@ mod tests {
         assert!(text.contains("line 1"), "{text}");
         assert!(text.contains("- link \"C\" [ref=e3]"), "{text}");
         assert!(text.contains("still valid"), "{text}");
+    }
+
+    #[test]
+    fn collect_refs_reads_every_ref_in_the_tree() {
+        let refs = collect_refs(&[
+            "- link \"A\" [ref=e1]".to_string(),
+            "- textbox \"q\" [ref=e7] value=hi".to_string(),
+            "- paragraph".to_string(),
+        ]);
+        assert_eq!(
+            refs,
+            std::collections::HashSet::from(["e1".to_string(), "e7".to_string()])
+        );
     }
 
     #[test]
