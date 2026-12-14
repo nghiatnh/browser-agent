@@ -11,6 +11,11 @@ use crate::observation::{collect_refs, Observation};
 
 /// Leaves room for a thought plus a handful of actions.
 const MAX_TOKENS: u32 = 1200;
+/// History safety valve: past this, the oldest steps are dropped. The system
+/// prompt and the task always stay.
+const HISTORY_CHARS: usize = 180_000;
+/// Messages that are never trimmed: the system prompt and the task.
+const PINNED_MESSAGES: usize = 2;
 
 /// What one executed action did, in terms of whether the cached tree still
 /// describes the page.
@@ -78,10 +83,10 @@ pub async fn run_agent(
     driver: &mut dyn Driver,
     brain: LlmClient,
 ) -> Result<String> {
-    let mut messages: Vec<Value> = vec![json!({
-        "role": "system",
-        "content": crate::prompt::system_prompt(),
-    })];
+    let mut messages: Vec<Value> = vec![
+        json!({"role": "system", "content": crate::prompt::system_prompt()}),
+        json!({"role": "user", "content": format!("TASK: {}", cfg.prompt)}),
+    ];
     // The first dump is always full; afterwards the daemon delta is applied to
     // the cached tree unless a navigation made the baseline invalid.
     let mut force_full = true;
@@ -114,7 +119,7 @@ pub async fn run_agent(
         );
         results.clear();
         debug!(step, chars = prompt.len(), "step prompt");
-        messages.push(json!({"role": "user", "content": prompt}));
+        push_message(&mut messages, json!({"role": "user", "content": prompt}));
 
         let actions = request_actions(&brain, &mut messages, &observation, step).await?;
         last_tree_step = Some(step);
@@ -164,6 +169,27 @@ pub async fn run_agent(
     )
 }
 
+fn push_message(messages: &mut Vec<Value>, message: Value) {
+    messages.push(message);
+    compact_history(messages);
+}
+
+/// Keep the oldest pin (system + task) and the newest steps under the budget.
+fn compact_history(messages: &mut Vec<Value>) {
+    fn chars(message: &Value) -> usize {
+        match message.get("content") {
+            Some(Value::String(text)) => text.chars().count(),
+            Some(other) => other.to_string().chars().count(),
+            None => 0,
+        }
+    }
+    let mut total: usize = messages.iter().map(chars).sum();
+    while messages.len() > PINNED_MESSAGES + 1 && total > HISTORY_CHARS {
+        let dropped = messages.remove(PINNED_MESSAGES);
+        total -= chars(&dropped);
+    }
+}
+
 /// Ask the brain for actions, allowing exactly one repair round when the reply
 /// is not JSON or asks for something unsafe.
 async fn request_actions(
@@ -189,13 +215,13 @@ async fn request_actions(
             completion_tokens = stats.completion_tokens,
             "brain reply"
         );
-        messages.push(json!({"role": "assistant", "content": content}));
+        push_message(messages, json!({"role": "assistant", "content": content}));
 
         let actions = match parse_action_list(&content) {
             Ok(actions) => actions,
             Err(err) => {
                 last_problem = format!("{err:#}");
-                messages.push(json!({
+                push_message(messages, json!({
                     "role": "user",
                     "content": format!(
                         "Your reply could not be used: {last_problem}\n\
@@ -212,7 +238,7 @@ async fn request_actions(
         }
         last_problem = problems.join("; ");
         warn!(step, problems = %last_problem, "actions rejected before running");
-        messages.push(json!({
+        push_message(messages, json!({
             "role": "user",
             "content": format!(
                 "These actions cannot run as written:\n- {}\n\
@@ -562,6 +588,43 @@ mod tests {
         assert_eq!(driver.looks(), vec!["what colour is the button?"]);
         let second = server.request(1).unwrap().to_string();
         assert!(second.contains("a blue button"), "{second}");
+    }
+
+    #[tokio::test]
+    async fn the_task_text_reaches_the_brain() {
+        let server = ChatServer::start(vec![finish("done")]).await;
+        let mut config = cfg(1);
+        config.prompt = "Book a flight to Tokyo".to_string();
+        run_agent(config, &mut FakeDriver::new(), brain(&server))
+            .await
+            .unwrap();
+        let first = server.request(0).unwrap().to_string();
+        assert!(
+            first.contains("Book a flight to Tokyo"),
+            "the model cannot do the task it never sees: {first}"
+        );
+    }
+
+    #[test]
+    fn history_keeps_the_task_and_drops_the_oldest_steps() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "rules"}),
+            json!({"role": "user", "content": "TASK: do it"}),
+        ];
+        for step in 0..20 {
+            push_message(
+                &mut messages,
+                json!({"role": "user", "content": "x".repeat(HISTORY_CHARS / 4) + &step.to_string()}),
+            );
+        }
+        let total: usize = messages
+            .iter()
+            .map(|m| m["content"].as_str().unwrap().chars().count())
+            .sum();
+        assert!(total <= HISTORY_CHARS, "history is still {total} chars");
+        assert_eq!(messages[0]["content"], "rules");
+        assert_eq!(messages[1]["content"], "TASK: do it");
+        assert!(messages.len() >= 3, "the newest step must survive");
     }
 
     #[tokio::test]

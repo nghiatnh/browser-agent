@@ -135,19 +135,21 @@ impl Observation {
     }
 }
 
-/// Every `[ref=eN]` in the tree, without the `@` the model writes.
+/// First ref on one tree line. The daemon prints `[ref=e3]` for plain elements
+/// and `[expanded=false, ref=e6]` for elements with attributes, so the ref is
+/// not always the first thing inside the brackets.
+pub fn first_ref(line: &str) -> Option<String> {
+    let start = line.find("ref=")? + 4;
+    let value: String = line[start..]
+        .chars()
+        .take_while(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+        .collect();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Every ref in the tree, without the `@` the model writes.
 pub fn collect_refs(tree: &[String]) -> std::collections::HashSet<String> {
-    let mut refs = std::collections::HashSet::new();
-    for line in tree {
-        let mut rest = line.as_str();
-        while let Some(start) = rest.find("[ref=") {
-            rest = &rest[start + 5..];
-            let Some(end) = rest.find(']') else { break };
-            refs.insert(rest[..end].to_string());
-            rest = &rest[end..];
-        }
-    }
-    refs
+    tree.iter().filter_map(|line| first_ref(line)).collect()
 }
 
 /// A tree a caller can carry between steps; `apply` is the only way it grows.
@@ -524,12 +526,30 @@ mod tests {
         let refs = collect_refs(&[
             "- link \"A\" [ref=e1]".to_string(),
             "- textbox \"q\" [ref=e7] value=hi".to_string(),
+            // Real daemon output: attributes come before the ref.
+            "- combobox \"Country\" [expanded=false, ref=e6]: Vietnam".to_string(),
+            "- option \"Vietnam\" [selected, ref=e8]".to_string(),
             "- paragraph".to_string(),
         ]);
         assert_eq!(
             refs,
-            std::collections::HashSet::from(["e1".to_string(), "e7".to_string()])
+            std::collections::HashSet::from([
+                "e1".to_string(),
+                "e7".to_string(),
+                "e6".to_string(),
+                "e8".to_string()
+            ])
         );
+    }
+
+    #[test]
+    fn first_ref_finds_the_ref_next_to_attributes() {
+        assert_eq!(
+            first_ref("- combobox \"Country\" [expanded=false, ref=e6]: Vietnam").as_deref(),
+            Some("e6")
+        );
+        assert_eq!(first_ref("- heading \"x\" [level=1, ref=e1]").as_deref(), Some("e1"));
+        assert_eq!(first_ref("- paragraph"), None);
     }
 
     #[test]

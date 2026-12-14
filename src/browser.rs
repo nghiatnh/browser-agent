@@ -31,7 +31,15 @@ impl BrowserDriver {
     /// Connect (starting the daemon when needed) and reset the session to one
     /// blank tab, so a run never observes the leftovers of the previous run.
     pub async fn connect(cfg: &Config) -> Result<Self> {
-        let daemon = DaemonClient::connect(cfg).await?;
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let dir = crate::daemon::socket_dir(&env);
+        Self::connect_in(&dir, cfg).await
+    }
+
+    /// Same, with an explicit socket directory (tests keep it out of the user's
+    /// session directory).
+    pub async fn connect_in(dir: &std::path::Path, cfg: &Config) -> Result<Self> {
+        let daemon = DaemonClient::connect_in(dir, cfg).await?;
         let mut driver = Self {
             daemon,
             eyes: Eyes::new(cfg),

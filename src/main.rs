@@ -3,11 +3,11 @@
 use anyhow::{bail, Context, Result};
 use browser_agent::agent::run_agent;
 use browser_agent::browser::BrowserDriver;
-use browser_agent::config::{env_files, Cli, Config, EnvMap};
+use browser_agent::config::{effective_env, Cli, Config};
 use browser_agent::daemon::{socket_dir, SessionLock};
 use browser_agent::llm::LlmClient;
 use clap::Parser;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -48,31 +48,6 @@ async fn run() -> Result<()> {
             bail!("the run timed out after {timeout:?} (--timeout-secs)")
         }
     }
-}
-
-/// Flags beat the process environment, which beats `.env` files, nearest file
-/// first; the per-user file comes last.
-fn effective_env() -> EnvMap {
-    let mut env: EnvMap = std::env::vars().collect();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let home = env
-        .get("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    for file in env_files(&cwd, &home) {
-        if !file.is_file() {
-            continue;
-        }
-        match dotenvy::from_path_iter(&file) {
-            Ok(pairs) => {
-                for (key, value) in pairs.flatten() {
-                    env.entry(key).or_insert(value);
-                }
-            }
-            Err(err) => eprintln!("warning: cannot read {}: {err}", file.display()),
-        }
-    }
-    env
 }
 
 fn init_tracing(log_file: Option<&Path>) -> Result<()> {

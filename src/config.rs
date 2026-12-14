@@ -167,6 +167,31 @@ pub fn find_in_path(name: &str, path_var: Option<&str>) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Process environment layered under the `.env` files: flags are applied later,
+/// and a real env var always wins over a file.
+pub fn effective_env() -> EnvMap {
+    let mut env: EnvMap = std::env::vars().collect();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = env
+        .get("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    for file in env_files(&cwd, &home) {
+        if !file.is_file() {
+            continue;
+        }
+        match dotenvy::from_path_iter(&file) {
+            Ok(pairs) => {
+                for (key, value) in pairs.flatten() {
+                    env.entry(key).or_insert(value);
+                }
+            }
+            Err(err) => eprintln!("warning: cannot read {}: {err}", file.display()),
+        }
+    }
+    env
+}
+
 /// `.env` files to load, nearest first: `start` and its parents, then the
 /// per-user file. Missing files are returned too; the caller skips them.
 pub fn env_files(start: &Path, home: &Path) -> Vec<PathBuf> {
