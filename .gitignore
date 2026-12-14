@@ -1,5 +1,5 @@
 /target
+/bin
+/.superpowers
 .env
-error_shots/
 *.log
-*.jpg
