@@ -104,7 +104,7 @@ browser-agent (Rust, 1 binary)
 | Trạng thái tab đầu run | `tab list`; giữ 1 tab, đóng các tab còn lại (đều của agent từ run trước), `open about:blank` trên tab đó | Tab cũ còn mở thì snapshot đầu tiên quan sát sai trang → e2e không deterministic |
 | Chạy song song | File lock `flock` trên `<socket_dir>/<session>.ba-lock`; bận → exit 2 kèm thông báo | Hai process cùng session sẽ click xen kẽ trên một Chrome — lỗi cực khó debug |
 | Profile | Profile riêng do agent-browser quản lý cho session; **không** dùng lại `~/.cache/browser-agent/profile` của v1 | Tránh lock/rác của Chrome cũ; login mới 1 lần rồi giữ |
-| `snapshot delta` | **Không dùng delta**. Mỗi step gửi cây đầy đủ (`interactive`, `includeUrls`, bỏ `compact`) | Delta trả hunk, model không có trạng thái để áp hunk → dễ click ref cũ; prompt vốn bị history chi phối, không phải tree |
+| `snapshot delta` | **Mặc định dùng delta** (`delta:true`): step đầu full, các step sau chỉ hunk/`unchanged`. Wrapper vẫn giữ cây đầy đủ ở phía mình (để log + debug). Model tự quyết định lấy lại toàn bộ bằng action `snapshot {full:true}` | Yêu cầu của người dùng: prompt nhỏ → nhanh, rẻ. Rủi ro hunk khó hiểu được bù bằng (a) action `snapshot full` cho model tự gọi, (b) prompt nói rõ cách đọc hunk, (c) tự force full sau navigation/tab switch vì baseline đã đổi |
 | History compaction | Như v1: giữ toàn bộ, van an toàn 180k ký tự, cắt từ cũ | Đã kiểm chứng ở v1; tránh prompt nổ |
 | `look` khi không có vision model | `VISION_MODEL` mặc định = brain. Nếu call eyes lỗi (model không nhận ảnh) → **tắt `look` cho phần còn lại của run**, báo model trong prompt, không exit | Fail-soft: task vẫn xong nhờ DOM; exit 2 chỉ vì thiếu vision là quá tay |
 | `--look false` | Tắt cả `look` tự động; ảnh cuối **vẫn ghi ra `target/`** (không phân tích) | Cần ảnh để debug, nhưng không tốn call |
@@ -125,9 +125,10 @@ Bootstrap (một lần mỗi process):
 Một step (mục tiêu 2 — một lượt):
 
 ```
-snapshot {interactive:true, includeUrls:true}   → tree đầy đủ + refs
-   ├─ data.url/title/tabs nếu có  → dùng luôn
-   └─ nếu thiếu → 1 request phụ (đo ở spike; nếu buộc phải có thì gộp bằng batch)
+snapshot {interactive:true, includeUrls:true, delta:true}
+   ├─ step đầu (hoặc sau navigation/tab switch): full tree + refs
+   ├─ các step sau: `unchanged` hoặc hunk {startLine, deleteCount, lines}
+   └─ data.url/title/tabs nếu có → dùng luôn; thiếu → 1 request phụ (đo ở spike)
 actions[]  (mỗi action 1 dòng, response là kết quả + lỗi; không snapshot lại giữa batch)
 ```
 
@@ -146,6 +147,7 @@ Action → request (tên field chốt ở spike):
 | eval | `eval {script}` | |
 | tab_* | `tab {op:new\|list\|switch\|close, ...}` | |
 | wait | `wait {ms}` / `wait --load` | |
+| snapshot (thêm) | `snapshot {interactive:true, includeUrls:true, full:true}` | Model gọi khi ref stale / hunk khó hiểu / nghi trang đã đổi |
 | loop end | `tab list` + `snapshot --delta` ở step sau | không gọi trong batch |
 | look | `screenshot {format:jpeg, quality:60, path:/dev/shm/ba-<pid>.jpg}` | xem §6 |
 | finish | không gọi browser | |
@@ -153,6 +155,15 @@ Action → request (tên field chốt ở spike):
 Bảo vệ batch (giữ từ v1 vì đúng): sau action có thể điều hướng, dừng batch; action
 id-based không tồn tại → dừng batch và báo model; ref hết hạn sau điều hướng do
 agent-browser tự báo lỗi `stale ref` → model lấy snapshot mới.
+
+Ba luật cho delta (ghi trong system prompt, không để model tự đoán):
+
+1. Hunk áp lên cây của **step gần nhất có cây**; `unchanged` nghĩa là ref ở step đó
+   vẫn dùng được. Không chắc → `{"action":"snapshot","full":true}`.
+2. Sau `navigate`/`new_tab`/`switch_tab`/`reload`, observation kế tiếp **luôn full**
+   (baseline đổi) — wrapper tự set `full:true`, không cần model xin.
+3. `stale ref`/`tab_gone` → model phải snapshot lại (full) trước khi click tiếp;
+   wrapper trả nguyên văn lỗi, không tự click lại.
 
 ## 6. `look` (model eyes riêng, trả text)
 
@@ -215,7 +226,8 @@ Flag: `--prompt/-p`, `--max-steps` (mặc định 20), `--timeout-secs` (180),
 ## 11. Kiểm thử
 
 - Unit: parse/validate action JSON, envelope builder, history compaction, retry logic,
-  `delta` application (áp hunk lên tree trước).
+  `delta` application (áp hunk lên cây cache để log/so sánh) và render hunk cho prompt
+  (`unchanged` vs hunk).
 - Replay: ghi lại response socket thật vào `tests/fixtures/*.jsonl`, test parser +
   vòng lặp không cần browser.
 - E2E (`BROWSER_AGENT_E2E=1`): binary agent-browser thật + fixture HTML local
