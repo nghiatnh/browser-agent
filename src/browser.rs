@@ -129,6 +129,39 @@ impl BrowserDriver {
         Observation::parse(&merged, &self.tree, force_full)
     }
 
+    /// Leave the last tree and a fresh screenshot next to the run, so a failed
+    /// or timed-out run can be inspected without repeating it.
+    pub async fn save_debug_artifacts(&mut self) -> Result<Vec<std::path::PathBuf>> {
+        std::fs::create_dir_all(&self.screenshot_dir).with_context(|| {
+            format!("creating {}", self.screenshot_dir.display())
+        })?;
+        let stamp = std::process::id();
+        let tree_path = self.screenshot_dir.join(format!("last-{stamp}.txt"));
+        std::fs::write(&tree_path, self.tree.join("\n"))
+            .with_context(|| format!("writing {}", tree_path.display()))?;
+        let shot_path = self.screenshot_dir.join(format!("last-{stamp}.jpg"));
+        let reply = self
+            .daemon
+            .call(
+                "screenshot",
+                json!({
+                    "path": shot_path,
+                    "annotate": false,
+                    "fullPage": false,
+                    "selector": null,
+                }),
+            )
+            .await
+            .context("debug screenshot request")?;
+        let mut saved = vec![tree_path];
+        if reply.success {
+            saved.push(shot_path);
+        } else {
+            warn!(error = %reply.error_text(), "debug screenshot failed");
+        }
+        Ok(saved)
+    }
+
     pub fn eyes(&self) -> Option<&Eyes> {
         self.eyes.as_ref()
     }

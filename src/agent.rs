@@ -75,7 +75,7 @@ pub trait Driver: Send {
 
 pub async fn run_agent(
     cfg: Config,
-    mut driver: Box<dyn Driver>,
+    driver: &mut dyn Driver,
     brain: LlmClient,
 ) -> Result<String> {
     let mut messages: Vec<Value> = vec![json!({
@@ -429,7 +429,7 @@ mod tests {
     async fn finishes_with_the_answer_only() {
         let server = ChatServer::start(vec![finish("42")]).await;
         let driver = FakeDriver::new();
-        let answer = run_agent(cfg(1), Box::new(driver.clone()), brain(&server))
+        let answer = run_agent(cfg(1), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert_eq!(answer, "42");
@@ -444,7 +444,7 @@ mod tests {
         ])
         .await;
         let driver = FakeDriver::new().fail_on("click", "element is covered by another element");
-        let answer = run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+        let answer = run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert_eq!(answer, "done");
@@ -467,7 +467,7 @@ mod tests {
         ])
         .await;
         let driver = FakeDriver::new().fail_on("click", "tab_gone");
-        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+        run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert_eq!(driver.calls(), vec!["click:@e1"]);
@@ -486,7 +486,7 @@ mod tests {
         ])
         .await;
         let driver = FakeDriver::new();
-        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+        run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert_eq!(driver.observes(), vec![true, true]);
@@ -495,7 +495,7 @@ mod tests {
     #[tokio::test]
     async fn one_bad_json_reply_gets_exactly_one_retry() {
         let server = ChatServer::start(vec!["not json at all".to_string(), finish("ok")]).await;
-        let answer = run_agent(cfg(1), Box::new(FakeDriver::new()), brain(&server))
+        let answer = run_agent(cfg(1), &mut FakeDriver::new(), brain(&server))
             .await
             .unwrap();
         assert_eq!(answer, "ok");
@@ -505,7 +505,7 @@ mod tests {
     #[tokio::test]
     async fn two_bad_json_replies_fail_the_run() {
         let server = ChatServer::start(vec!["nope".to_string(), "still nope".to_string()]).await;
-        let err = run_agent(cfg(1), Box::new(FakeDriver::new()), brain(&server))
+        let err = run_agent(cfg(1), &mut FakeDriver::new(), brain(&server))
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("JSON"), "{err:#}");
@@ -520,7 +520,7 @@ mod tests {
         ])
         .await;
         let driver = FakeDriver::new();
-        let answer = run_agent(cfg(1), Box::new(driver.clone()), brain(&server))
+        let answer = run_agent(cfg(1), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert_eq!(answer, "fixed");
@@ -541,7 +541,7 @@ mod tests {
         ])
         .await;
         let driver = FakeDriver::new();
-        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+        run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert!(driver.calls().is_empty(), "the click after snapshot must be dropped");
@@ -556,7 +556,7 @@ mod tests {
         ])
         .await;
         let driver = FakeDriver::new();
-        run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+        run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert_eq!(driver.looks(), vec!["what colour is the button?"]);
@@ -568,7 +568,7 @@ mod tests {
     async fn hitting_the_step_limit_is_an_error_with_an_empty_answer() {
         let server = ChatServer::start(vec![reply("{\"action\":\"back\"}")]).await;
         let driver = FakeDriver::new();
-        let err = run_agent(cfg(2), Box::new(driver.clone()), brain(&server))
+        let err = run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("step limit"), "{err:#}");

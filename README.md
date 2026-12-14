@@ -1,130 +1,162 @@
 # browser-agent
 
-CLI Rust điều khiển Chrome tốc độ cao bằng prompt: **một dòng lệnh vào, một câu trả lời ra stdout**.
+CLI Rust: **một prompt vào, đúng câu trả lời ra stdout**. Nó không tự lái Chrome;
+nó nói chuyện trực tiếp với daemon của
+[`vercel-labs/agent-browser`](https://github.com/vercel-labs/agent-browser) qua unix
+socket, và dùng một model DeepSeek làm "brain" + một model vision làm "eyes".
 
 ```bash
-browser-agent --prompt "Vào https://news.ycombinator.com và lấy tiêu đề bài viết top 1" > out.txt
+browser-agent --prompt "Vào https://news.ycombinator.com lấy tiêu đề bài top 1" > out.txt
 cat out.txt   # chỉ có câu trả lời
 ```
 
-## Kiến trúc
+## Vì sao viết lại (v1 → v2)
 
-```
-              ┌───────────────────── background, push-based ─────────────────────┐
-CDP screencast │ frame → watch (ảnh lỗi 0ms) → ack ngay → throttle 400ms →       │
-(JPEG q60)     │ pixel-diff 32x32 grayscale (>3%) → semaphore(3) → Vision API    │
-              │ → BTreeMap<seq, text>                                            │
-              └──────────────────────────────────────────────────────────────────┘
-                                │ drain theo đúng thứ tự seq_id
-                                ▼
-   Observe (som.js: DOM Set-of-Mark) → Think (DeepSeek, JSON action batching)
-                                → Act (CDP input thật) → Finish (in stdout, exit 0)
-```
-
-- **Brain** (`DEEPSEEK_*`): model text thuần, nhận *Pruned DOM* + *Vision Timeline* + *History*, trả một mảng action.
-- **Eyes** (`VISION_*`): cùng endpoint OpenAI-compatible, nhận frame JPEG đã downscale ≤640px, trả 1–2 câu tiếng Anh mô tả UI (popup, toast, lỗi, loading).
-- **Closed toolset**: agent chỉ có action browser + ghi log + chụp ảnh lỗi. Không bash, không đọc/ghi file tùy ý.
-
-## Yêu cầu
-
-- Rust 1.85+ (build release), Chrome/Chromium bất kỳ.
-- Endpoint OpenAI-compatible cho brain và eyes (DeepSeek, OpenRouter, vLLM, Ollama…).
+v1 tự viết toàn bộ lớp CDP (chromiumoxide, som.js, screencast, vision worker) — ~3.5k
+dòng kèm nhiều bug tự gây (SingletonLock, race screencast, đóng nhầm tab của người
+dùng khi attach). agent-browser đã làm tốt phần đó và **đã có daemon giữ Chrome ấm**,
+nên v2 bỏ hẳn lớp CDP: mỗi action là **một dòng JSON qua socket** (~1 ms), không spawn
+process. Chi tiết và các phương án đã loại: [spec](docs/superpowers/specs/2026-12-14-agent-browser-wrapper-design.md).
 
 ## Cài đặt
 
 ```bash
-cp .env.example .env    # điền key
+./install.sh                 # tải agent-browser v0.45.0 (release binary, không cần Node) vào ./bin
+cp .env.example .env         # điền DEEPSEEK_API_KEY
 cargo build --release
-./target/release/browser-agent --prompt "..." > out.txt
+./target/release/browser-agent --prompt "Vào https://example.com, trang này nói gì?" > out.txt
 ```
 
-## Cấu hình (env / `.env`)
+`install.sh` pin **v0.45.0** vì wire protocol không được document; nó kiểm tra sha256
+của release trước khi cài. Chrome dùng bản có sẵn (`BG_CHROME`, mặc định
+`/usr/bin/google-chrome`).
+
+Lần chạy đầu: daemon + Chrome khởi động (~0.6 s), các lần sau dùng lại daemon nên
+vào trang gần như ngay. Session cố định giữ **login qua các lần chạy**; muốn đăng nhập
+một lần thì chạy `--headed` rồi làm tay trong cửa sổ đó.
+
+## Cách dùng
+
+```bash
+browser-agent -p "Điền form đăng ký ở tests/fixtures/form.html rồi đọc thông báo" --headed
+browser-agent -p "..." --max-steps 40 --timeout-secs 300
+browser-agent -p "..." --look false --log-file run.log
+```
+
+Xem agent làm gì: `--headed` mở cửa sổ Chrome; log chi tiết:
+`RUST_LOG=browser_agent=debug browser-agent -p "..." --log-file run.log`.
+
+## Hợp đồng ra
+
+- **stdout**: đúng một thứ — `final_answer` của action `finish`. Không log, không
+  tiến trình.
+- **stderr** hoặc `--log-file`: mọi log (step, token, latency, lỗi daemon).
+- **exit 0** = xong. **exit 2** = fail và **stdout rỗng**: hết `--max-steps`, quá
+  `--timeout-secs`, JSON sai 2 lần, không tìm thấy binary, daemon chết.
+- Run fail hoặc timeout vẫn để lại ảnh + cây DOM cuối ở `target/browser-agent/`.
+
+## Cấu hình
 
 | Biến | Ý nghĩa | Mặc định |
 |---|---|---|
-| `DEEPSEEK_API_KEY` | key của brain (bắt buộc) | — |
+| `DEEPSEEK_API_KEY` | key brain (bắt buộc) | — |
 | `DEEPSEEK_BASE_URL` | base URL OpenAI-compatible | `https://api.deepseek.com/v1` |
 | `DEEPSEEK_MODEL` | model brain | `deepseek-chat` |
-| `VISION_API_KEY` | key của eyes | fallback brain |
+| `VISION_API_KEY` | key eyes | fallback brain |
 | `VISION_BASE_URL` | base URL eyes | fallback brain |
 | `VISION_MODEL` | model eyes (phải nhận `image_url`) | fallback brain |
-| `CDP_URL` | dùng Chrome đang chạy, ví dụ `http://127.0.0.1:9222` | tự launch |
-| `CHROME_PATH` | đường dẫn binary Chrome | auto-detect |
-| `BROWSER_AGENT_PROFILE` | profile persistent | `~/.cache/browser-agent/profile` |
+| `BG_SESSION` | session agent-browser (1 daemon + 1 profile) | `browser-agent` |
+| `BG_CHROME` | Chrome executable | `/usr/bin/google-chrome` |
+| `BG_BINARY` | đường dẫn binary agent-browser | `./bin/agent-browser` → `PATH` |
+| `AGENT_BROWSER_SOCKET_DIR` | nơi chứa socket của daemon | theo agent-browser |
+| `BG_SCREENSHOT_DIR` | nơi lưu ảnh debug khi fail | `target/browser-agent` |
 
-Thứ tự tìm Chrome: `CHROME_PATH` → `CHROME` → `/usr/bin/google-chrome*`, `chromium*` → `~/.cache/ms-playwright/chromium-*/chrome-linux/chrome`.
-
-## Cờ CLI
+Thứ tự: cờ CLI → biến môi trường → `.env` (gần nhất trước) → `~/.config/browser-agent/.env`.
 
 | Cờ | Mặc định | Ý nghĩa |
 |---|---|---|
-| `--prompt, -p` | bắt buộc | yêu cầu cho agent |
-| `--headless <bool>` | `true` | chạy ẩn |
-| `--max-steps <n>` | `20` | số vòng Observe→Think→Act |
-| `--screenshot-dir <path>` | `./error_shots` | nơi lưu JPEG khi lỗi |
-| `--log-file <path>` | stderr | ghi log ra file |
-| `--enable-vision <bool>` | `true` | bật/tắt screencast + vision |
-| `--timeout-secs <n>` | `180` | ngân sách thời gian toàn run |
+| `--prompt, -p` | bắt buộc | việc cần làm |
+| `--max-steps` | `20` | số vòng observe → think → act |
+| `--timeout-secs` | `180` | trần thời gian toàn run |
+| `--headed` | tắt | hiện cửa sổ Chrome |
+| `--look <bool>` | `true` | bật/tắt phân tích ảnh chụp |
+| `--log-file` | stderr | ghi log ra file |
+| `--agent-browser` | tự tìm | đường dẫn binary agent-browser |
+| `--session` | `browser-agent` | session daemon (đổi = profile/login khác) |
+| `--chrome` | `/usr/bin/google-chrome` | Chrome executable |
 
-## Hợp đồng stdout/stderr
+## Một step chạy thế nào
 
-- **stdout**: đúng một thứ — `final_answer`, in ra chỉ khi agent gọi `finish` và đã validate.
-- **stderr** (hoặc `--log-file`): mọi log CDP, vision, prompt/response, token usage, lỗi.
-- Thất bại (hết `--max-steps`, JSON sai 2 lần, CDP chết, quá `--timeout-secs`): **stdout rỗng, exit code 2**.
-- Muốn xem chi tiết: `RUST_LOG=browser_agent=debug ./target/release/browser-agent -p "..." 2>run.log`.
+```
+snapshot {interactive, delta}  +  tab_list        ← 2 request, ~7 ms tổng
+        ↓
+prompt (chỉ phần thay đổi của cây a11y) → brain → actions[]
+        ↓
+từng action gửi thẳng daemon, dừng batch khi action fail hoặc trang đổi
+```
+
+- Cây accessibility tree kèm ref `@e12`. **Ref là cách duy nhất** để click/fill.
+- Step đầu (và sau `navigate`/`back`/tab switch) là cây đầy đủ; các step sau dùng
+  delta: `unchanged` hoặc một hunk "thay N dòng ở dòng L".
+- Model tự xin lại cây đầy đủ bằng `{"action":"snapshot","full":true}`; wrapper tự
+  force full sau mọi thay đổi baseline.
+- Batch dừng ngay khi một action fail hoặc làm đổi trang: model không bao giờ click
+  bằng ref nó chưa thấy.
 
 ## Action set
 
-`navigate`, `click`, `click_coords`, `type`, `select_option`, `hover`, `press_key`, `scroll`, `wait`, `read_text`, `back`, `new_tab`, `switch_tab`, `close_tab`, `write_log`, `save_error_screenshot`, `finish`.
+| Action | Ghi chú |
+|---|---|
+| `navigate {url}` | chỉ http/https/file/about:blank |
+| `snapshot {full?}` | xin lại cây; `full:true` bỏ delta |
+| `click {ref}` | fail khi phần tử bị che |
+| `fill {ref,text}` / `type {ref,text,enter?}` | `type` + `enter` = type rồi Enter |
+| `press {key}`, `select {ref,value}` | |
+| `scroll {delta_y}` | âm = lên |
+| `back`, `wait {ms}`, `read {selector?}`, `eval {script}` | `read` không selector = cả trang |
+| `tab_new {url?}`, `tab_list`, `tab_switch {tab_id}`, `tab_close {tab_id?}` | `tab_id` dạng `t1`; không cho đóng tab cuối |
+| `look {question}` | ảnh chụp → model eyes → text (tối đa 6 lần/run) |
+| `finish {final_answer}` | in ra stdout và kết thúc |
 
-Batch được thực thi tuần tự; sau mỗi action làm đổi trang, agent kiểm tra URL + `element_id` còn tồn tại, lệch thì cắt batch và báo lại cho vòng sau (tránh click mù vào toạ độ cũ).
+## `look`
 
-### Nhiều tab (kể cả popup OAuth)
+`look` chụp màn hình vào tmpfs (`/dev/shm/browser-agent/`), đọc bytes, base64 và gửi
+thẳng vào model eyes dưới dạng `data:image/jpeg;base64,...`; **ảnh không vào history**,
+chỉ câu trả lời text. Dùng khi trang có ảnh/canvas/chart hoặc khi DOM không giải thích
+được điều mắt người thấy.
 
-- Prompt có block `TABS`: mỗi tab là `[id] title - url`, tab đang active đánh dấu `*`; `element_id` luôn thuộc tab đang active.
-- Popup `window.open` / link `target=_blank` được **tự nhận và tự chuyển sang active** ngay sau click/Enter (đối chiếu danh sách target với sổ tab), nên flow "Đăng nhập bằng Google" làm tiếp được trong tab mới; xong thì `switch_tab` về tab cũ.
-- `tab_id` không bao giờ tái sử dụng; đóng tab active thì tab bên trái thành active; **không cho đóng tab cuối cùng**.
-- Tab action làm id phần tử cũ mất hiệu lực → batch tự dừng sau tab action.
-- Screencast/vision/ảnh lỗi **đi theo tab active** (stop tab cũ, clear buffer, start tab mới) nên ảnh lỗi không bao giờ là frame của tab khác.
-- Chế độ `CDP_URL` (bám Chrome đang chạy): tab của người dùng **không** bị nhận, không bị switch, không bị đóng; chỉ tab do agent mở mới được đóng khi thoát.
+- Tối đa 6 lần/run, 1 lần/step (kể cả lần tự chụp sau khi action fail).
+- Model eyes từ chối ảnh hoặc lỗi ⇒ `look` tự tắt cho phần còn lại của run, task vẫn
+  xong nhờ DOM (không exit 2).
+- `--look false` chỉ tắt phân tích; ảnh debug cuối run vẫn được lưu.
 
-## Cơ chế tiết kiệm
+## Giới hạn đã biết
 
-- Screencast JPEG q60, `everyNthFrame=1` (với `3`, trang tĩnh không phát frame nào — xem DESIGN_NOTES §3.1).
-- Throttle 400ms/frame, pixel-diff 32x32 grayscale (>3% MAD) trước khi gọi API.
-- Tối đa 3 request vision đồng thời; hết slot thì drop frame (không xếp hàng vô hạn).
-- Ảnh gửi vision được downscale ≤640px, q55.
-- DOM prune: tối đa 180 phần tử tương tác, text ≤80 ký tự/phần tử; trước khi cắt, phần tử được **ưu tiên**: trong dialog/modal đang mở → trong viewport → theo loại (input/button/select trước link). Nhờ vậy nút "Search" trong date picker của Google Flights không bị 60 ô lịch đẩy ra khỏi danh sách.
+- **Không có attach mode** (`CDP_URL`): agent luôn mở Chrome với profile riêng của
+  session. Muốn xem thì `--headed`, không đụng vào Chrome cá nhân.
+- Wire protocol **pin theo agent-browser v0.45.0** (xem [docs/wire.md](docs/wire.md)).
+  Nâng version phải chạy lại spike.
+- Chỉ những gì agent-browser expose: không có API riêng cho iframe/shadow DOM phức
+  tạp; `read`/`eval` là đường đọc text.
+- Một session chỉ chạy một run một lúc (`flock`); run thứ hai exit 2 ngay.
 
 ## Test
 
 ```bash
-cargo test                     # unit tests (không cần Chrome, không cần API key)
-BROWSER_AGENT_E2E=1 cargo test # thêm e2e trên Chrome headless với fixture HTML local
+cargo test                      # unit + CLI, không cần Chrome, không cần key
+BROWSER_AGENT_E2E=1 cargo test  # e2e trên daemon agent-browser thật + fixture HTML local
 ```
 
-Fixture e2e phủ: `som.js`, click chuột thật, `type` (kể cả fallback native setter cho controlled input), `<select>`, click phần tử nằm ngoài viewport (auto scroll-into-view), `read_text`, popup `window.open` tự thành tab active + `switch_tab`/`close_tab` + chặn đóng tab cuối, screencast chạy lại theo tab mới.
-
-Chẩn đoán tay (không cần LLM):
-
-```bash
-cargo run --release --example smoke -- tests/fixtures/form.html   # kiểm tra lớp CDP
-cargo run --release --example vision_probe -- https://example.com # kiểm tra screencast/vision
-cargo run --release --example login_probe -- <url> <email> <password>  # chẩn đoán form login + network tap
-cargo run --release --example proto_bench                            # đo chi phí từng primitive CDP (so với Playwright: DESIGN_NOTES §7)
-```
-
-## Ghi chú thiết kế
-
-Xem [DESIGN_NOTES.md](DESIGN_NOTES.md) để biết các chỗ cố ý khác spec và lý do kỹ thuật.
+Fixture: `tests/fixtures/{form,long,tabs,popup}.html`. Bench socket tay: xem bảng
+latency đo được trong [docs/wire.md](docs/wire.md).
 
 ## Troubleshooting
 
-| Triệu chứng | Nguyên nhân / cách xử lý |
+| Triệu chứng | Cách xử lý |
 |---|---|
-| `Chrome did not start within 45s; the profile ... may be locked` | Một Chrome khác đang dùng cùng profile. Đóng nó, hoặc dùng `BROWSER_AGENT_PROFILE` khác. Lock mồ côi (PID đã chết) được tự dọn trên Linux |
-| Không thấy log vision | Vision mặc định log ở mức `debug`: `RUST_LOG=browser_agent=debug` |
-| `WS Invalid message: data did not match any variant` | Chrome mới hơn protocol sinh của `chromiumoxide`; vô hại, đã hạ xuống `error` |
-| `browser-agent: missing environment variable DEEPSEEK_API_KEY` | Chưa có `.env` hoặc chưa export key |
-| Agent trả lời chung chung, không có số liệu | Site chặn/captcha hoặc DOM rỗng; xem `VISION TIMELINE` và `HISTORY` trong log để biết nó kẹt ở đâu |
-| Muốn xem mọi prompt gửi model | `RUST_LOG=browser_agent=debug ... 2> run.log` rồi grep `brain exchange` / `vision frame described` |
+| `agent-browser binary not found` | `./install.sh`, hoặc `--agent-browser /path`, hoặc `BG_BINARY` |
+| `another run is using session ...` | Run khác đang chạy; đợi, hoặc `--session` khác |
+| `daemon socket unreachable` | `agent-browser doctor`, hoặc xoá `<socket_dir>/<session>.*` rồi chạy lại |
+| Mất login | Session/profile đã đổi hoặc bị xoá; chạy `--headed` để đăng nhập lại |
+| Agent trả lời chung chung | Site chặn/captcha hoặc cây a11y rỗng; xem log `observation`/`action` |
+| `look` không trả gì | Model eyes không nhận ảnh; log sẽ nói `look is off for this run` |
