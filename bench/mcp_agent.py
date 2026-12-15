@@ -26,6 +26,8 @@ ALLOWED = [
     "browser_evaluate",
     "browser_tabs",
     "browser_take_screenshot",
+    "browser_wait_for",
+    "browser_navigate_back",
 ]
 
 SYSTEM = """You are a browser agent driving Playwright MCP tools over MCP.
@@ -42,6 +44,7 @@ Tools you may use:
 - browser_evaluate {"function": "() => document.title"}
 - browser_tabs {"action": "list"}
 - browser_take_screenshot {}
+- browser_wait_for {"time": 30}   wait N seconds, or {"text": "..."} / {"textGone": "..."}
 
 Rules:
 - Actions run in order; stop and look again when one fails.
@@ -52,8 +55,11 @@ Rules:
 
 class Mcp:
     def __init__(self):
+        # MCP_ARGS carries extra server flags, e.g. "--storage-state=/tmp/state.json"
+        cmd = ["npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"]
+        cmd += [a for a in os.environ.get("MCP_ARGS", "").split() if a]
         self.p = subprocess.Popen(
-            ["npx", "-y", "@playwright/mcp@latest", "--headless", "--isolated"],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -150,7 +156,7 @@ def main():
     total_prompt = total_completion = 0
     started = time.perf_counter()
     answer = None
-    for step in range(1, 21):
+    for step in range(1, 31):
         reply, llm_ms, prompt_tokens, completion_tokens = chat(env, messages)
         total_prompt += prompt_tokens
         total_completion += completion_tokens

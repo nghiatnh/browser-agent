@@ -255,10 +255,15 @@ fn parse_delta(snapshot: &Value, force_full: bool) -> Result<TreeDelta> {
                         .get("deleteCount")
                         .and_then(Value::as_u64)
                         .unwrap_or_default() as usize;
+                    // Observed both shapes from the daemon: one multi-line string
+                    // and an array of single lines (short hunks, e.g. form fills).
                     let lines = match change.get("lines") {
                         Some(Value::String(text)) => lines_of(text),
-                        Some(Value::Array(items)) if items.is_empty() => Vec::new(),
-                        Some(Value::Array(_)) => bail!("treeChange lines must be a string"),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .flat_map(lines_of)
+                            .collect(),
                         _ => Vec::new(),
                     };
                     Ok(TreeDelta::Hunk {
@@ -402,6 +407,26 @@ mod tests {
         );
         let err = parsed.unwrap_err();
         assert!(format!("{err:#}").contains("line"), "parse must not swallow a bad hunk: {err:#}");
+    }
+
+    #[test]
+    fn parses_a_hunk_whose_lines_arrive_as_an_array() {
+        let prev = vec!["- a [ref=e1]".to_string(), "- b [ref=e2]".to_string()];
+        let obs = Observation::parse(
+            &json!({"snapshot": {"kind": "delta", "treeChange": {
+                "startLine": 1, "deleteCount": 1, "lines": ["- b2 [ref=e3]", "- c [ref=e4]"]}}}),
+            &prev,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            obs.tree,
+            vec![
+                "- a [ref=e1]".to_string(),
+                "- b2 [ref=e3]".to_string(),
+                "- c [ref=e4]".to_string()
+            ]
+        );
     }
 
     #[test]

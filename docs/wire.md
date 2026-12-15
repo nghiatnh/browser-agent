@@ -69,8 +69,10 @@ Có delta (`delta:true`) — refs gộp vào `data.snapshot`, và có 3 dạng:
              "refs":{...},"removedRefs":["e2"]}}
 ```
 
-`tree` và `lines` là **một chuỗi nhiều dòng** (không phải mảng); `treeChange` áp theo
-dòng, gốc 0. `kind:"delta"` chỉ xuất hiện khi cây thực sự đổi.
+Cả hai dạng đều đã gặp thật: `tree` luôn là một chuỗi nhiều dòng, còn `lines` có thể
+là **một chuỗi nhiều dòng** hoặc **mảng chuỗi** (hunk ngắn, vd. sau `fill` — đo lại
+2026-12-15 trên v0.45.0). Parser phải nhận cả hai. `treeChange` áp theo dòng, gốc 0.
+`kind:"delta"` chỉ xuất hiện khi cây thực sự đổi.
 
 ## Không có batch phía server
 
