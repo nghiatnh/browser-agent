@@ -121,7 +121,7 @@ impl Observation {
         if !self.title.is_empty() {
             out.push_str(&format!("TITLE: {}\n", self.title));
         }
-        if !self.tabs.is_empty() {
+        if self.tabs.len() > 1 {
             out.push_str("TABS:\n");
             for tab in &self.tabs {
                 let mark = if tab.active { '*' } else { ' ' };
@@ -241,7 +241,7 @@ fn render_changes(out: &mut String, step: &str, removed: &[String], added: &[Str
         }
     }
     out.push_str(&format!(
-        "All other lines are exactly as in {step}; their refs are still valid.\n"
+        "All other lines and refs from {step} are still valid.\n"
     ));
 }
 

@@ -184,11 +184,12 @@ pub async fn run_agent(
             }
             match action {
                 Action::Finish { final_answer } => return Ok(final_answer.trim().to_string()),
-                Action::Snapshot { .. } => {
+                Action::Snapshot { full } => {
                     // Nothing after this in the batch can use refs the model
-                    // has not seen yet.
-                    info!(step, "model asked for a full snapshot");
-                    force_full = true;
+                    // has not seen yet. A plain snapshot still uses the daemon
+                    // delta; only full:true pays for the whole tree again.
+                    info!(step, full, "model asked for a snapshot");
+                    force_full |= *full;
                     break;
                 }
                 Action::Look { question } => match driver.look(question).await {
@@ -720,6 +721,20 @@ mod tests {
             .unwrap();
         assert!(driver.calls().is_empty(), "the click after snapshot must be dropped");
         assert_eq!(driver.observes(), vec![true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_plain_snapshot_keeps_using_delta_observations() {
+        let server = ChatServer::start(vec![
+            reply("{\"action\":\"snapshot\"}"),
+            finish("done"),
+        ])
+        .await;
+        let driver = FakeDriver::new();
+        run_agent(cfg(2), &mut driver.clone(), brain(&server))
+            .await
+            .unwrap();
+        assert_eq!(driver.observes(), vec![true, false]);
     }
 
     #[tokio::test]
