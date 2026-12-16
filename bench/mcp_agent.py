@@ -170,20 +170,40 @@ def main():
             answer = parsed["answer"]
             print(f"step {step}: llm {llm_ms:.0f} ms, prompt {prompt_tokens} tok -> answer")
             break
+        actions = parsed.get("actions", [])
+        if not isinstance(actions, list):
+            actions = []
+        bad = [a for a in actions if not isinstance(a, dict) or not isinstance(a.get("tool"), str)]
+        if bad:
+            # The model sometimes answers with a bare string. Ask once more
+            # instead of crashing the harness, like the real agent's repair round.
+            print(f"step {step}: llm {llm_ms:.0f} ms, prompt {prompt_tokens} tok -> bad action shape")
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "RESULTS:\n- invalid action format: each item of `actions` must be an "
+                        'object like {"tool": "browser_click", "args": {...}} or '
+                        '{"tool": "browser_snapshot", "args": {}}. '
+                        "Reply with the corrected JSON object."
+                    ),
+                }
+            )
+            continue
         results = []
-        for action in parsed.get("actions", []):
+        for action in actions:
             tool = action.get("tool")
             if tool not in ALLOWED:
                 results.append(f"{tool}: refused (not in the allowed list)")
                 continue
-            out = mcp.tool(tool, action.get("args", {}))
+            args = action.get("args", {})
+            out = mcp.tool(tool, args if isinstance(args, dict) else {})
             if os.environ.get("BENCH_VERBOSE"):
                 flag = "ERR" if out.startswith("ERROR") else "ok "
-                print(f"    {flag} {tool} {json.dumps(action.get('args', {}))[:110]} -> {out[:110]!r}")
+                print(f"    {flag} {tool} {json.dumps(args)[:110]} -> {out[:110]!r}")
             results.append(f"{tool} -> {out}")
         print(
-            f"step {step}: llm {llm_ms:.0f} ms, prompt {prompt_tokens} tok, "
-            f"{len(parsed.get('actions', []))} tool call(s)"
+            f"step {step}: llm {llm_ms:.0f} ms, prompt {prompt_tokens} tok, {len(actions)} tool call(s)"
         )
         messages.append({"role": "user", "content": "RESULTS:\n" + "\n\n".join(results)})
 
