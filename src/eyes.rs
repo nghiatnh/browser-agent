@@ -174,15 +174,27 @@ mod tests {
         assert_eq!(seen.len(), 1);
         let (prompt, encoded) = seen[0].split_once('|').unwrap();
         assert_eq!(prompt, "what colour is the button?");
-        assert!(encoded.starts_with("/9j/"), "the image must arrive as base64: {encoded}");
+        assert!(
+            encoded.starts_with("/9j/"),
+            "the image must arrive as base64: {encoded}"
+        );
     }
 
     #[tokio::test]
     async fn look_disables_itself_after_the_model_rejects_the_image() {
         let (mut eyes, _fake) = eyes(vec![Err(anyhow::anyhow!("model does not support images"))]);
-        let err = eyes.look(b"\xFF\xD8\xFF", "what is this?").await.unwrap_err();
-        assert!(format!("{err:#}").contains("does not support images"), "{err:#}");
-        assert!(!eyes.available(), "look must be switched off for the rest of the run");
+        let err = eyes
+            .look(b"\xFF\xD8\xFF", "what is this?")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not support images"),
+            "{err:#}"
+        );
+        assert!(
+            !eyes.available(),
+            "look must be switched off for the rest of the run"
+        );
     }
 
     #[tokio::test]
@@ -200,7 +212,11 @@ mod tests {
     async fn a_long_answer_is_cut_to_a_budget() {
         let (mut eyes, _fake) = eyes(vec![Ok("x".repeat(2000))]);
         let answer = eyes.look(b"\xFF\xD8\xFF", "q").await.unwrap();
-        assert_eq!(answer.chars().count(), MAX_ANSWER_CHARS + 1, "600 chars plus the ellipsis");
+        assert_eq!(
+            answer.chars().count(),
+            MAX_ANSWER_CHARS + 1,
+            "600 chars plus the ellipsis"
+        );
         assert!(answer.ends_with('…'));
     }
 

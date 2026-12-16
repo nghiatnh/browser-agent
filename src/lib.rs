@@ -8,7 +8,7 @@ pub mod mcp;
 pub mod observation;
 pub mod prompt;
 
+pub mod browser;
+pub mod eyes;
 #[cfg(test)]
 pub mod testutil;
-pub mod eyes;
-pub mod browser;

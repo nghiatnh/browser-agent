@@ -10,7 +10,7 @@ crate, so you can run the Playwright side without building ours.
 | `mcp_bench.py <url>` | The same actions through `@playwright/mcp` over stdio, plus MCP `initialize` (npx spawn + handshake) cost and inline image size. |
 | `payload_bench.py <socket> [<out-dir>] [<base-url>]` | What the model actually sees on each stack, counted in `cl100k_base` tokens; dumps both texts for `llm_bench.py`. |
 | `llm_bench.py <ours-dump> <mcp-dump>` | Real DeepSeek prefill latency at the two prompt sizes, using the same `DEEPSEEK_*` settings as the binary. |
-| `mcp_agent.py "<task>" <start-url>` | End-to-end agent loop on Playwright MCP with the same model and a prompt equivalent to ours (steps, wall time, tokens, tool time). |
+| `mcp_agent.py "<task>" <start-url> [options]` | End-to-end agent loop on Playwright MCP (`--target playwright`, default) or `browser-agent mcp` (`--target browser-agent`) with the same model and per-target system prompt/tool list (steps, wall time, tokens, tool time, answer). Supports `--session <name>` and `--storage-state <file>`; optional `BENCH_EXPECT=<substring>` checks the answer and `BENCH_VERBOSE=1` prints each tool call. |
 
 Requirements: Python 3.9+; Node 18+ and network access on first run for the MCP
 side; `tiktoken` only for `payload_bench.py`.
@@ -34,11 +34,30 @@ python3 bench/mcp_bench.py http://127.0.0.1:8899/form.html
 python3 -m venv /tmp/bench-venv && /tmp/bench-venv/bin/pip install tiktoken
 /tmp/bench-venv/bin/python bench/payload_bench.py /tmp/bench-sock/bench.sock /tmp/bench-payload
 
-# end-to-end loop on MCP (reads DEEPSEEK_* from the repo .env, like the binary)
+# end-to-end loop on Playwright MCP (reads DEEPSEEK_* from the repo .env, like the binary)
 /tmp/bench-venv/bin/python bench/mcp_agent.py "<task>" "<start-url>"
+
+# the same loop on browser-agent's own MCP stdio server
+cargo build --release
+export AGENT_BROWSER_SOCKET_DIR=/tmp/bench-sock
+BENCH_EXPECT="Northwind Atlas" /tmp/bench-venv/bin/python bench/mcp_agent.py \
+  "<task>" "http://127.0.0.1:8899/async.html" \
+  --target browser-agent --session mcp_bench_async
+
+# logged-in site: pass a Playwright storage-state JSON to either target
+# (never commit the file); browser-agent maps it to `mcp --storage-state <file>`,
+# Playwright to `--storage-state=<file>`
+python3 bench/mcp_agent.py "<task>" "https://talk2data.bioturing.com/" \
+  --target browser-agent --session mcp_t2d_ours --storage-state /tmp/t2d-auth.json
 ```
 
 `BENCH_VERBOSE=1` makes `mcp_agent.py` print every tool call and its result.
+For `--target browser-agent`, the harness uses `BROWSER_AGENT_BIN` (default
+`target/release/browser-agent`, falling back to `target/debug`), `BG_BINARY`
+(default `bin/agent-browser`), creates a unique session unless `--session` is
+given, and closes that daemon in a `finally` block (cleanup is not timed).
+Playwright keeps `--headless --isolated` plus extra `MCP_ARGS`. Run the two
+targets sequentially for logged-in sites so concurrent sessions do not race.
 
 ## Reading the numbers
 

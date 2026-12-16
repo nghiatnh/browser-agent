@@ -105,11 +105,7 @@ impl BrowserDriver {
 
     /// One daemon request with the documented recovery: a broken stream costs
     /// one reconnect, and only a read-only request is repeated.
-    async fn call(
-        &mut self,
-        action: &str,
-        params: Value,
-    ) -> Result<crate::daemon::DaemonReply> {
+    async fn call(&mut self, action: &str, params: Value) -> Result<crate::daemon::DaemonReply> {
         self.call_with_timeout(action, params, None).await
     }
 
@@ -120,10 +116,11 @@ impl BrowserDriver {
         timeout: Option<Duration>,
     ) -> Result<crate::daemon::DaemonReply> {
         let result = match timeout {
-            Some(limit) => self
-                .daemon
-                .call_with_timeout(action, params.clone(), limit)
-                .await,
+            Some(limit) => {
+                self.daemon
+                    .call_with_timeout(action, params.clone(), limit)
+                    .await
+            }
             None => self.daemon.call(action, params.clone()).await,
         };
         match result {
@@ -240,9 +237,8 @@ impl BrowserDriver {
     /// Leave the last tree and a fresh screenshot next to the run, so a failed
     /// or timed-out run can be inspected without repeating it.
     pub async fn save_debug_artifacts(&mut self) -> Result<Vec<std::path::PathBuf>> {
-        std::fs::create_dir_all(&self.screenshot_dir).with_context(|| {
-            format!("creating {}", self.screenshot_dir.display())
-        })?;
+        std::fs::create_dir_all(&self.screenshot_dir)
+            .with_context(|| format!("creating {}", self.screenshot_dir.display()))?;
         let stamp = std::process::id();
         let tree_path = self.screenshot_dir.join(format!("last-{stamp}.txt"));
         std::fs::write(&tree_path, self.tree.join("\n"))
@@ -279,6 +275,7 @@ impl BrowserDriver {
 
     /// A condition wait that the browser resolves by itself, so the model does
     /// not have to poll with `wait ms`.
+    #[allow(clippy::too_many_arguments)]
     async fn wait_for(
         &mut self,
         selector: Option<&str>,
@@ -307,7 +304,8 @@ impl BrowserDriver {
         let client_timeout = Duration::from_millis(timeout + 5_000);
         let reply = match kind {
             "selector" => {
-                let mut params = json!({ "selector": selector.unwrap().trim(), "timeout": timeout });
+                let mut params =
+                    json!({ "selector": selector.unwrap().trim(), "timeout": timeout });
                 if let Some(state) = state {
                     params["state"] = json!(state);
                 } else {
@@ -354,10 +352,7 @@ impl BrowserDriver {
             }
             let result = reply.data().get("result").cloned().unwrap_or(Value::Null);
             let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            let waited = result
-                .get("ms")
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
+            let waited = result.get("ms").and_then(Value::as_u64).unwrap_or_default();
             if ok {
                 return Ok(Outcome {
                     detail: format!("wait_for({label}) ok after {waited}ms"),
@@ -425,7 +420,10 @@ impl BrowserDriver {
             return None;
         }
         let (role, target_name) = parse_stale_locator(&reply.error_text())?;
-        let fresh = self.call("snapshot", json!({ "interactive": true })).await.ok()?;
+        let fresh = self
+            .call("snapshot", json!({ "interactive": true }))
+            .await
+            .ok()?;
         if !fresh.success {
             return None;
         }
@@ -443,7 +441,11 @@ impl BrowserDriver {
                 }
             })
             .collect();
-        let unique: Vec<&String> = matching.iter().collect::<std::collections::HashSet<_>>().into_iter().collect();
+        let unique: Vec<&String> = matching
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
         let new_ref = match unique.as_slice() {
             [one] => (*one).clone(),
             _ => return None,
@@ -573,7 +575,10 @@ impl Driver for BrowserDriver {
         }
         let Some((name, params)) = request_for(action, &self.tabs)? else {
             return Ok(Outcome {
-                detail: format!("{name_hint} is handled by the loop, not the browser", name_hint = action_hint(action)),
+                detail: format!(
+                    "{name_hint} is handled by the loop, not the browser",
+                    name_hint = action_hint(action)
+                ),
                 failed: true,
                 ..Outcome::default()
             });
@@ -664,8 +669,7 @@ impl Driver for BrowserDriver {
         let dir = eyes.dir().to_path_buf();
         let path = eyes.path_for(step);
         self.look_step = Some(step);
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let reply = self
             .call(
                 "screenshot",
@@ -867,7 +871,10 @@ pub(crate) fn request_for(
         ),
         Action::Scroll { delta_y } => {
             let (direction, amount) = scroll(*delta_y);
-            ("scroll", json!({ "direction": direction, "amount": amount }))
+            (
+                "scroll",
+                json!({ "direction": direction, "amount": amount }),
+            )
         }
         Action::Back => ("back", json!({})),
         Action::Wait { ms } => ("wait", json!({ "timeout": ms })),
@@ -990,10 +997,14 @@ mod tests {
 
     #[test]
     fn type_never_sends_an_unknown_enter_field() {
-        let (name, params) = request("{\"action\":\"type\",\"ref\":\"@e3\",\"text\":\"abc\",\"enter\":true}");
+        let (name, params) =
+            request("{\"action\":\"type\",\"ref\":\"@e3\",\"text\":\"abc\",\"enter\":true}");
         assert_eq!(name, "type");
         assert_eq!(params, json!({"selector": "@e3", "text": "abc"}));
-        assert!(params.get("enter").is_none(), "the daemon has no enter flag: {params}");
+        assert!(
+            params.get("enter").is_none(),
+            "the daemon has no enter flag: {params}"
+        );
     }
 
     #[test]
@@ -1010,15 +1021,36 @@ mod tests {
 
     #[test]
     fn simple_actions_map_to_their_daemon_names() {
-        assert_eq!(request("{\"action\":\"navigate\",\"url\":\"https://x/\"}"), ("navigate", json!({"url": "https://x/"})));
+        assert_eq!(
+            request("{\"action\":\"navigate\",\"url\":\"https://x/\"}"),
+            ("navigate", json!({"url": "https://x/"}))
+        );
         assert_eq!(request("{\"action\":\"back\"}"), ("back", json!({})));
-        assert_eq!(request("{\"action\":\"press\",\"key\":\"Enter\"}"), ("press", json!({"key": "Enter"})));
-        assert_eq!(request("{\"action\":\"wait\",\"ms\":500}"), ("wait", json!({"timeout": 500})));
-        assert_eq!(request("{\"action\":\"read\"}"), ("read", json!({"timeout": 10000})));
-        assert_eq!(request("{\"action\":\"eval\",\"script\":\"1+1\"}"), ("evaluate", json!({"script": "1+1"})));
-        assert_eq!(request("{\"action\":\"tab_list\"}"), ("tab_list", json!({})));
+        assert_eq!(
+            request("{\"action\":\"press\",\"key\":\"Enter\"}"),
+            ("press", json!({"key": "Enter"}))
+        );
+        assert_eq!(
+            request("{\"action\":\"wait\",\"ms\":500}"),
+            ("wait", json!({"timeout": 500}))
+        );
+        assert_eq!(
+            request("{\"action\":\"read\"}"),
+            ("read", json!({"timeout": 10000}))
+        );
+        assert_eq!(
+            request("{\"action\":\"eval\",\"script\":\"1+1\"}"),
+            ("evaluate", json!({"script": "1+1"}))
+        );
+        assert_eq!(
+            request("{\"action\":\"tab_list\"}"),
+            ("tab_list", json!({}))
+        );
         assert_eq!(request("{\"action\":\"tab_new\"}"), ("tab_new", json!({})));
-        assert_eq!(request("{\"action\":\"tab_new\",\"url\":\"https://x/\"}"), ("tab_new", json!({"url": "https://x/"})));
+        assert_eq!(
+            request("{\"action\":\"tab_new\",\"url\":\"https://x/\"}"),
+            ("tab_new", json!({"url": "https://x/"}))
+        );
     }
 
     #[test]
@@ -1027,7 +1059,10 @@ mod tests {
         assert_eq!(name, "evaluate");
         let script = params["script"].as_str().unwrap();
         assert!(script.contains("querySelector"), "{script}");
-        assert!(script.contains("\"main > p\""), "the selector must be quoted as JSON: {script}");
+        assert!(
+            script.contains("\"main > p\""),
+            "the selector must be quoted as JSON: {script}"
+        );
         assert!(script.contains("no element matches selector"), "{script}");
     }
 
@@ -1060,7 +1095,10 @@ mod tests {
             "{\"action\":\"look\",\"question\":\"q\"}",
             "{\"action\":\"finish\",\"final_answer\":\"a\"}",
         ] {
-            assert!(request_for(&action(one), &tabs()).unwrap().is_none(), "{one}");
+            assert!(
+                request_for(&action(one), &tabs()).unwrap().is_none(),
+                "{one}"
+            );
         }
     }
 
@@ -1072,7 +1110,11 @@ mod tests {
             &json!({"content": "Hello\nWorld"}),
         );
         assert!(!outcome.failed);
-        assert!(outcome.detail.contains("Hello\nWorld"), "{}", outcome.detail);
+        assert!(
+            outcome.detail.contains("Hello\nWorld"),
+            "{}",
+            outcome.detail
+        );
     }
 
     #[test]
@@ -1082,15 +1124,18 @@ mod tests {
             &action("{\"action\":\"eval\",\"script\":\"document.title\"}"),
             &json!({"result": "Example Domain"}),
         );
-        assert!(outcome.detail.contains("Example Domain"), "{}", outcome.detail);
+        assert!(
+            outcome.detail.contains("Example Domain"),
+            "{}",
+            outcome.detail
+        );
     }
 
     #[test]
     fn stale_locator_errors_yield_the_role_and_trimmed_name() {
-        let (role, name) = parse_stale_locator(
-            "Could not locate element with role=checkbox name=CD3-EPSILON   ",
-        )
-        .unwrap();
+        let (role, name) =
+            parse_stale_locator("Could not locate element with role=checkbox name=CD3-EPSILON   ")
+                .unwrap();
         assert_eq!(role, "checkbox");
         assert_eq!(name, "cd3-epsilon");
         assert!(parse_stale_locator("Unknown ref: e5").is_none());
@@ -1107,16 +1152,28 @@ mod tests {
             .iter()
             .filter_map(|line| {
                 let (role, name) = line_role_and_name(line)?;
-                Some((role.to_string(), normalize_target_name(&name), first_ref(line)))
+                Some((
+                    role.to_string(),
+                    normalize_target_name(&name),
+                    first_ref(line),
+                ))
             })
             .collect();
         assert_eq!(
             parsed[0],
-            ("button".to_string(), "close".to_string(), Some("e47".to_string()))
+            (
+                "button".to_string(),
+                "close".to_string(),
+                Some("e47".to_string())
+            )
         );
         assert_eq!(
             parsed[1],
-            ("checkbox".to_string(), "cd3e".to_string(), Some("e187".to_string()))
+            (
+                "checkbox".to_string(),
+                "cd3e".to_string(),
+                Some("e187".to_string())
+            )
         );
     }
 
@@ -1139,7 +1196,10 @@ mod tests {
             "{\"action\":\"read\"}",
             "{\"action\":\"press\",\"key\":\"Tab\"}",
         ] {
-            assert!(!may_navigate(&action(one)), "{one} must not cost a URL request");
+            assert!(
+                !may_navigate(&action(one)),
+                "{one} must not cost a URL request"
+            );
         }
     }
 
@@ -1163,11 +1223,7 @@ mod tests {
             &json!({}),
         );
         assert!(close.tab_changed && !close.url_changed);
-        let new = success_outcome(
-            "tab_new",
-            &action("{\"action\":\"tab_new\"}"),
-            &json!({}),
-        );
+        let new = success_outcome("tab_new", &action("{\"action\":\"tab_new\"}"), &json!({}));
         assert!(new.tab_changed && !new.url_changed);
         let click = success_outcome(
             "click",

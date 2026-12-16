@@ -101,11 +101,7 @@ pub trait Driver: Send {
     }
 }
 
-pub async fn run_agent(
-    cfg: Config,
-    driver: &mut dyn Driver,
-    brain: LlmClient,
-) -> Result<String> {
+pub async fn run_agent(cfg: Config, driver: &mut dyn Driver, brain: LlmClient) -> Result<String> {
     let mut messages: Vec<Value> = vec![
         json!({"role": "system", "content": crate::prompt::system_prompt(driver.look_ready())}),
         json!({"role": "user", "content": format!("TASK: {}", cfg.prompt)}),
@@ -144,7 +140,11 @@ pub async fn run_agent(
             .await
             .with_context(|| format!("step {step}: observing the page"))?;
         force_full = false;
-        let tree_chars: usize = observation.tree.iter().map(|line| line.chars().count() + 1).sum();
+        let tree_chars: usize = observation
+            .tree
+            .iter()
+            .map(|line| line.chars().count() + 1)
+            .sum();
         info!(
             step,
             url = %observation.url,
@@ -159,12 +159,8 @@ pub async fn run_agent(
             warn!(step, note, "snapshot response was incomplete");
         }
 
-        let mut prompt = crate::prompt::build_user_prompt(
-            step,
-            &observation,
-            last_tree_step,
-            &results,
-        );
+        let mut prompt =
+            crate::prompt::build_user_prompt(step, &observation, last_tree_step, &results);
         if compact && !carry_notes.is_empty() {
             prompt = format!(
                 "EARLIER ACTION RESULTS (kept from before a context reset):\n{}\n\n{prompt}",
@@ -394,13 +390,16 @@ async fn request_actions(
             Ok(actions) => actions,
             Err(err) => {
                 last_problem = format!("{err:#}");
-                push_message(messages, json!({
-                    "role": "user",
-                    "content": format!(
-                        "Your reply could not be used: {last_problem}\n\
-                         Reply again with exactly one JSON object and nothing else."
-                    ),
-                }));
+                push_message(
+                    messages,
+                    json!({
+                        "role": "user",
+                        "content": format!(
+                            "Your reply could not be used: {last_problem}\n\
+                             Reply again with exactly one JSON object and nothing else."
+                        ),
+                    }),
+                );
                 continue;
             }
         };
@@ -411,15 +410,18 @@ async fn request_actions(
         }
         last_problem = problems.join("; ");
         warn!(step, problems = %last_problem, "actions rejected before running");
-        push_message(messages, json!({
-            "role": "user",
-            "content": format!(
-                "These actions cannot run as written:\n- {}\n\
-                 Fix exactly these problems and reply with the JSON object again. \
-                 Only refs listed in the page above exist.",
-                problems.join("\n- ")
-            ),
-        }));
+        push_message(
+            messages,
+            json!({
+                "role": "user",
+                "content": format!(
+                    "These actions cannot run as written:\n- {}\n\
+                     Fix exactly these problems and reply with the JSON object again. \
+                     Only refs listed in the page above exist.",
+                    problems.join("\n- ")
+                ),
+            }),
+        );
     }
 
     bail!("the model did not produce a runnable action list after one retry: {last_problem}")
@@ -535,9 +537,10 @@ mod tests {
             Action::Navigate { url } => url.clone(),
             Action::Press { key } => key.clone(),
             Action::Eval { script } => script.clone(),
-            Action::TabSwitch { tab_id } | Action::TabClose { tab_id: Some(tab_id) } => {
-                tab_id.clone()
-            }
+            Action::TabSwitch { tab_id }
+            | Action::TabClose {
+                tab_id: Some(tab_id),
+            } => tab_id.clone(),
             _ => String::new(),
         }
     }
@@ -621,7 +624,9 @@ mod tests {
     }
 
     fn finish(answer: &str) -> String {
-        reply(&format!("{{\"action\":\"finish\",\"final_answer\":\"{answer}\"}}"))
+        reply(&format!(
+            "{{\"action\":\"finish\",\"final_answer\":\"{answer}\"}}"
+        ))
     }
 
     fn click(element: &str) -> String {
@@ -638,7 +643,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer, "42");
-        assert!(driver.calls().is_empty(), "finish must not touch the browser");
+        assert!(
+            driver.calls().is_empty(),
+            "finish must not touch the browser"
+        );
     }
 
     #[tokio::test]
@@ -656,7 +664,10 @@ mod tests {
         assert_eq!(driver.calls(), vec!["click:@e1"], "@e2 must never run");
         let second = server.request(1).unwrap();
         let text = second.to_string();
-        assert!(text.contains("covered"), "the failure must reach the model: {text}");
+        assert!(
+            text.contains("covered"),
+            "the failure must reach the model: {text}"
+        );
         assert!(
             driver.observes() == vec![true, false],
             "a failed click does not change pages: {:?}",
@@ -666,11 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_action_does_not_pay_for_an_automatic_look() {
-        let server = ChatServer::start(vec![
-            reply(&click("@e1")),
-            finish("done"),
-        ])
-        .await;
+        let server = ChatServer::start(vec![reply(&click("@e1")), finish("done")]).await;
         let driver = FakeDriver::new().fail_on("click", "the page did something odd");
         run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
@@ -740,19 +747,21 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_ref_is_sent_back_to_the_model_instead_of_being_clicked() {
-        let server = ChatServer::start(vec![
-            reply(&click("@e9")),
-            finish("fixed"),
-        ])
-        .await;
+        let server = ChatServer::start(vec![reply(&click("@e9")), finish("fixed")]).await;
         let driver = FakeDriver::new();
         let answer = run_agent(cfg(1), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
         assert_eq!(answer, "fixed");
-        assert!(driver.calls().is_empty(), "an unknown ref must not reach the browser");
+        assert!(
+            driver.calls().is_empty(),
+            "an unknown ref must not reach the browser"
+        );
         let second = server.request(1).unwrap().to_string();
-        assert!(second.contains("@e9"), "the model must see which ref was wrong: {second}");
+        assert!(
+            second.contains("@e9"),
+            "the model must see which ref was wrong: {second}"
+        );
     }
 
     #[tokio::test]
@@ -770,17 +779,17 @@ mod tests {
         run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
-        assert!(driver.calls().is_empty(), "the click after snapshot must be dropped");
+        assert!(
+            driver.calls().is_empty(),
+            "the click after snapshot must be dropped"
+        );
         assert_eq!(driver.observes(), vec![true, true]);
     }
 
     #[tokio::test]
     async fn a_plain_snapshot_keeps_using_delta_observations() {
-        let server = ChatServer::start(vec![
-            reply("{\"action\":\"snapshot\"}"),
-            finish("done"),
-        ])
-        .await;
+        let server =
+            ChatServer::start(vec![reply("{\"action\":\"snapshot\"}"), finish("done")]).await;
         let driver = FakeDriver::new();
         run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await

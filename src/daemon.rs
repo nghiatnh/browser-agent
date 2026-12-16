@@ -172,13 +172,19 @@ impl DaemonClient {
                 }
             }
             let reply = DaemonReply {
-                success: value.get("success").and_then(Value::as_bool).unwrap_or(false),
+                success: value
+                    .get("success")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 data: value.get("data").cloned(),
                 error: value
                     .get("error")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                code: value.get("code").and_then(Value::as_str).map(str::to_string),
+                code: value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 warning: value
                     .get("warning")
                     .and_then(Value::as_str)
@@ -397,7 +403,10 @@ mod tests {
             socket_dir(&env(&[("XDG_RUNTIME_DIR", "/run/u"), ("HOME", "/h")])),
             PathBuf::from("/run/u/agent-browser")
         );
-        assert_eq!(socket_dir(&env(&[("HOME", "/h")])), PathBuf::from("/h/.agent-browser"));
+        assert_eq!(
+            socket_dir(&env(&[("HOME", "/h")])),
+            PathBuf::from("/h/.agent-browser")
+        );
         assert_eq!(
             socket_dir(&env(&[("AGENT_BROWSER_SOCKET_DIR", "")])),
             std::env::temp_dir().join("agent-browser")
@@ -415,9 +424,11 @@ mod tests {
     #[tokio::test]
     async fn call_sends_one_json_line_and_parses_the_reply() {
         let dir = tempfile::tempdir().unwrap();
-        let mut seen = spawn_fake_daemon(dir.path(), "s", |_| {
-            json!({"success": true, "data": {"ok": 1}})
-        })
+        let mut seen = spawn_fake_daemon(
+            dir.path(),
+            "s",
+            |_| json!({"success": true, "data": {"ok": 1}}),
+        )
         .await;
         let mut client = DaemonClient::connect_at(dir.path(), "s").await.unwrap();
         let reply = client
@@ -441,9 +452,11 @@ mod tests {
     #[tokio::test]
     async fn daemon_error_is_returned_not_panicked() {
         let dir = tempfile::tempdir().unwrap();
-        let _seen = spawn_fake_daemon(dir.path(), "s", |_| {
-            json!({"success": false, "error": "Unknown ref: e9", "code": "stale_ref"})
-        })
+        let _seen = spawn_fake_daemon(
+            dir.path(),
+            "s",
+            |_| json!({"success": false, "error": "Unknown ref: e9", "code": "stale_ref"}),
+        )
         .await;
         let mut client = DaemonClient::connect_at(dir.path(), "s").await.unwrap();
         let reply = client
@@ -494,9 +507,11 @@ mod tests {
     #[tokio::test]
     async fn a_reply_with_a_foreign_id_is_an_error_not_a_misattribution() {
         let dir = tempfile::tempdir().unwrap();
-        let _seen = spawn_fake_daemon(dir.path(), "s", |_| {
-            json!({"id": "someone-else", "success": true, "data": {"ok": 1}})
-        })
+        let _seen = spawn_fake_daemon(
+            dir.path(),
+            "s",
+            |_| json!({"id": "someone-else", "success": true, "data": {"ok": 1}}),
+        )
         .await;
         let mut client = DaemonClient::connect_at(dir.path(), "s").await.unwrap();
         let err = client.call("url", json!({})).await.unwrap_err();
@@ -540,7 +555,10 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("timed out"), "{err:#}");
         let refused = client.call("url", json!({})).await.unwrap_err();
-        assert!(format!("{refused:#}").contains("out of sync"), "{refused:#}");
+        assert!(
+            format!("{refused:#}").contains("out of sync"),
+            "{refused:#}"
+        );
 
         client.reconnect().await.unwrap();
         let reply = client.call("url", json!({})).await.unwrap();
@@ -564,7 +582,9 @@ mod tests {
     #[tokio::test]
     async fn connect_without_a_daemon_reports_where_it_looked() {
         let dir = tempfile::tempdir().unwrap();
-        let err = DaemonClient::connect_at(dir.path(), "nope").await.unwrap_err();
+        let err = DaemonClient::connect_at(dir.path(), "nope")
+            .await
+            .unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("nope.sock"), "{text}");
     }

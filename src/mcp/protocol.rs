@@ -23,7 +23,9 @@ pub enum IncomingMessage {
 pub fn parse_line(line: &str) -> IncomingMessage {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
-        Err(_) => return IncomingMessage::Invalid(error_response(Value::Null, -32700, "Parse error")),
+        Err(_) => {
+            return IncomingMessage::Invalid(error_response(Value::Null, -32700, "Parse error"))
+        }
     };
     let Some(object) = value.as_object() else {
         return IncomingMessage::Invalid(error_response(Value::Null, -32600, "Invalid Request"));
@@ -105,7 +107,8 @@ mod tests {
             }
             _ => panic!("expected notification"),
         }
-        let line = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
+        let line =
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
         match parse_line(line) {
             IncomingMessage::Notification { method, .. } => {
                 assert_eq!(method, "notifications/cancelled")
@@ -141,11 +144,7 @@ mod tests {
     fn request_parses_id_method_and_params() {
         let line = r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"x":1}}"#;
         match parse_line(line) {
-            IncomingMessage::Request {
-                id,
-                method,
-                params,
-            } => {
+            IncomingMessage::Request { id, method, params } => {
                 assert_eq!(id, json!(7));
                 assert_eq!(method, "ping");
                 assert_eq!(params, json!({"x": 1}));

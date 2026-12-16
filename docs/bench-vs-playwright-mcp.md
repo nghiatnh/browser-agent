@@ -128,3 +128,115 @@ python3 -m venv /tmp/opencode/bench/venv && /tmp/opencode/bench/venv/bin/pip ins
 # end-to-end vòng agent trên MCP (dùng DEEPSEEK_* trong .env như binary)
 /tmp/opencode/bench/venv/bin/python bench/mcp_agent.py "<task>" "<start-url>"
 ```
+
+## 6. `browser-agent mcp` vs Playwright MCP (đo 2026-12-16)
+
+Phần 1–4 so **socket trần** với Playwright MCP. Phần này so **MCP với MCP**: cùng
+external agent loop (`bench/mcp_agent.py`, model `deepseek-v4.1-flash`, temperature 0,
+tối đa 30 step, action chạy tuần tự), cùng task, cùng máy/Chrome headless. Hai bên:
+
+| | `browser-agent mcp` | Playwright MCP |
+|---|---|---|
+| Tiến trình | `target/release/browser-agent mcp --session <name>` (stdio) | `npx -y @playwright/mcp@latest --headless --isolated` |
+| Browser layer | wrapper mỏng gọi daemon `agent-browser` qua unix socket | Playwright trực tiếp trong tiến trình MCP |
+| Auth | `--storage-state <file>` + tool `browser_cookies`/`browser_storage*`/`browser_auth` | `--storage-state=<file>` |
+| System prompt | 14 browser tool của ours (~540 token cho task fixture) | 11 tool của Playwright (~385 token) |
+
+Cách đo: mỗi cấu hình chạy **1 lần**; `steps` = số LLM call, `tool calls` = tổng số
+lần gọi tool, `wall` = thời gian sau `initialize` (không tính handshake), token lấy
+từ `usage` của API (prompt token là tổng cộng dồn qua các step vì history lớn dần),
+`tool time` = tổng thời gian chờ MCP tool. Cột `init` là spawn + handshake.
+
+### 6.1 Fixture local (`tests/fixtures/*`, HTTP server 127.0.0.1)
+
+| Task | Stack | Steps | Tool calls | Wall (s) | Prompt tok | Completion tok | Tool time (s) | Init (s) | Kết quả |
+|---|---|---|---|---|---|---|---|---|---|
+| `form.html`: điền Ada/Lovelace/Japan + Submit + đọc thông báo | browser-agent MCP | 6 | 7 | **10.50** | 5,902 | 349 | 2.64* | **0.005** | PASS |
+| form | Playwright MCP | 6 | 7 | 11.21 | **5,676** | 372 | **1.34** | 1.286 | PASS |
+| `async.html`: Load products, đợi catalog, liệt kê sản phẩm | browser-agent MCP | 8 | 7 | 12.11 | 6,883 | 362 | 1.82* | **0.005** | PASS |
+| async | Playwright MCP | 7 | 6 | **10.49** | **5,952** | 317 | **1.28** | 1.411 | PASS |
+| `reports.html`: đợi báo cáo, đọc Revenue + Top region | browser-agent MCP | 5 | 4 | **8.91** | 3,646 | 272 | **2.47*** | **0.003** | PASS |
+| reports | Playwright MCP | 5 | 4 | 12.78 | **3,464** | 252 | 5.63** | 1.009 | PASS |
+
+\* `browser_snapshot`/tool đầu tiên của ours gồm **lazy connect**: bootstrap daemon +
+mở Chrome ~1.7–2.5 s, nên tổng tool time của phiên ngắn bị cộng thời gian khởi động
+này. Playwright khởi động Chrome ở phía server MCP (không nằm trong `init`).
+\*\* Playwright chọn `browser_wait_for {time: 5}` (chờ cố định 5 s); ours đợi bằng
+điều kiện rồi `browser_read` (115 ms + 4 ms).
+
+### 6.2 Real site: talk2data.bioturing.com (cần login)
+
+Cookie talk2data được clone từ Chrome thật bằng script local (không sửa profile thật),
+tạo file Playwright storage-state (21 cookies, có `t2dauth`), truyền cho cả hai bằng
+`--storage-state`; clone mới trước mỗi lần chạy, xóa sau khi đo và không đưa vào repo.
+Hai bên không chạy song song.
+
+| Task | Stack | Steps | Tool calls | Wall (s) | Prompt tok | Completion tok | Tool time (s) | Init (s) | Kết quả |
+|---|---|---|---|---|---|---|---|---|---|
+| Analysis: đóng popup/tour/tooltip, thêm CD3E qua Add genes, Escape, đợi dot plot, đọc legend Average expression | browser-agent MCP | 19 | 18 | **48.40** | 130,734 | 1,346 | **13.77** | **0.005** | PASS (CD3E, 0–1.54) |
+| Analysis | Playwright MCP | 12 | 16 | 52.53 | **84,821** | 887 | 31.60 | 0.995 | PASS (CD3E, 0–1.54) |
+| Studies: đóng popup, mở tab Studies, tìm GSE153075, đọc tiêu đề đầy đủ | browser-agent MCP | 6 | 5 | **21.07** | **12,703** | **447** | 12.93 | **0.004** | PASS |
+| Studies | Playwright MCP | 9 | 8 | 28.11 | 33,143 | 605 | **13.20** | 1.071 | PASS |
+
+Tổng thời gian tool theo tên (ms, cộng các lần gọi trong phiên):
+
+| Tool | Analysis Playwright | Analysis browser-agent | Studies Playwright | Studies browser-agent |
+|---|---|---|---|---|
+| `browser_click` | 14,977 | 4,172 | 3,729 | 1,932 |
+| `browser_navigate` | 7,451 | 6,955 | 7,299 | 7,437 |
+| `browser_wait_for` | 8,111 | 141 | — | 84 |
+| `browser_snapshot` | 772 | 1,762* | 695 | 1,775* |
+| `browser_type` / `browser_fill` | 39 | 162 | 1,473 | 1,697 |
+| `browser_press*` | 52 | 209 | — | — |
+| `browser_take_screenshot` | 202 | 109 | — | — |
+| `browser_read` | — | 257 | — | — |
+
+\* Gồm lazy connect + Chrome boot lần đầu của ours.
+
+### 6.3 Nhận xét
+
+- **Khởi động**: `initialize` của `browser-agent mcp` 3–5 ms (không spawn gì, lazy
+  connect) so với 1.0–1.4 s của Playwright MCP (spawn npx + Node). Cái giá là tool
+  đầu tiên của ours trả thêm ~1.7–2.5 s để bootstrap daemon + Chrome.
+- **Tool latency**: với action, MCP của ours thừa hưởng lợi thế socket của phần 1 —
+  click trên talk2data 4.2 s vs 15.0 s (Analysis), 1.9 s vs 3.7 s (Studies); tổng
+  tool time Analysis 13.8 s vs 31.6 s. Navigate tương đương (cùng trang mạng thật).
+- **Token**: không thắng tuyệt đối. System prompt của ours dài hơn (~+150 token/call
+  cho 14 tool) nên fixture ngắn tốn hơn 4–16% prompt token; Studies ours ít step hơn
+  nên tốn 12.7k vs 33.1k token; Analysis ours nhiều step hơn (19 vs 12) nên tốn
+  130.7k vs 84.8k. Số step phụ thuộc model/ngữ cảnh và chỉ chạy 1 lần mỗi cấu hình —
+  không kết luận token thắng/thua từ các số này.
+- **Wall time**: LLM latency chi phối (Analysis: LLM+overhead ≈ 20.9 s của Playwright
+  vs 34.6 s của ours do 19 vs 12 step; Studies: 14.9 s vs 8.1 s). Wall chênh lệch
+  nhỏ giữa các phiên không có ý nghĩa thống kê, nhưng tool time thấp giúp ours bớt
+  nhạy với số action.
+- **Auth**: `--storage-state` hoạt động trên cả hai stack với cookie clone; `browser-agent
+  mcp` nạp cookies qua daemon `state_load` trước khi agent làm gì, login thành công,
+  không cần `DEEPSEEK_API_KEY` ở phía server MCP.
+- **Độ đúng**: cả 10 lần chạy đều PASS; Analysis trả đúng CD3E + legend Average
+  expression 0–1.54; Studies trả đúng tiêu đề
+  `Co-emergence of cardiac and gut tissues promotes cardiomyocyte maturation within human iPSC-derived organoids`.
+
+### 6.4 Cách chạy lại
+
+```bash
+cargo build --release
+# fixture server
+python3 -m http.server 8899 --bind 127.0.0.1 --directory tests/fixtures &
+mkdir -p /tmp/opencode/bench/sock
+export AGENT_BROWSER_SOCKET_DIR=/tmp/opencode/bench/sock
+
+# fixture, hai stack
+BENCH_EXPECT="Hello Ada Lovelace from Japan" \
+  python3 bench/mcp_agent.py "<task>" "http://127.0.0.1:8899/form.html" --target playwright
+BENCH_EXPECT="Hello Ada Lovelace from Japan" \
+  python3 bench/mcp_agent.py "<task>" "http://127.0.0.1:8899/form.html" \
+  --target browser-agent --session mcp_bench_form
+
+# site cần login: tạo storage-state JSON từ cookie hợp lệ của bạn (không commit),
+# rồi chạy tuần tự hai target với --storage-state <file>
+python3 bench/mcp_agent.py "<task>" "https://talk2data.bioturing.com/" \
+  --target playwright --storage-state /tmp/t2d-auth.json
+python3 bench/mcp_agent.py "<task>" "https://talk2data.bioturing.com/" \
+  --target browser-agent --session mcp_t2d_ours --storage-state /tmp/t2d-auth.json
+```

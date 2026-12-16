@@ -210,7 +210,12 @@ impl LlmClient {
 
     /// Eyes: one image plus a question, text back. The image travels inline as a
     /// `data:` URI so nothing is written to disk on the way to the model.
-    pub async fn chat_vision(&self, jpeg_b64: &str, prompt: &str, max_tokens: u32) -> Result<String> {
+    pub async fn chat_vision(
+        &self,
+        jpeg_b64: &str,
+        prompt: &str,
+        max_tokens: u32,
+    ) -> Result<String> {
         let messages = vec![json!({
             "role": "user",
             "content": [
@@ -239,13 +244,19 @@ fn preview(text: &str, limit: usize) -> String {
 pub fn parse_action_list(raw: &str) -> Result<Vec<Action>> {
     let candidate = extract_json(raw)
         .ok_or_else(|| anyhow!("model reply has no JSON object: {}", preview(raw, 300)))?;
-    let value: Value = serde_json::from_str(&candidate)
-        .with_context(|| format!("model reply is not valid JSON: {}", preview(&candidate, 300)))?;
+    let value: Value = serde_json::from_str(&candidate).with_context(|| {
+        format!(
+            "model reply is not valid JSON: {}",
+            preview(&candidate, 300)
+        )
+    })?;
     let actions = match &value {
-        Value::Object(map) => map
-            .get("actions")
-            .cloned()
-            .ok_or_else(|| anyhow!("model reply JSON has no `actions` array: {}", preview(&candidate, 300)))?,
+        Value::Object(map) => map.get("actions").cloned().ok_or_else(|| {
+            anyhow!(
+                "model reply JSON has no `actions` array: {}",
+                preview(&candidate, 300)
+            )
+        })?,
         Value::Array(items) => Value::Array(items.clone()),
         other => bail!(
             "model reply JSON must be an object with `actions`, got {}",
@@ -339,7 +350,9 @@ pub fn validate_actions(
                     }
                 }
                 let left = match &closing {
-                    Some(id) => tab_ids.len().saturating_sub(usize::from(tab_ids.contains(id))),
+                    Some(id) => tab_ids
+                        .len()
+                        .saturating_sub(usize::from(tab_ids.contains(id))),
                     None => tab_ids.len().saturating_sub(1),
                 };
                 if left == 0 {
@@ -388,11 +401,18 @@ pub fn validate_action_semantics(action: &Action) -> Vec<String> {
             timeout_ms,
         } => {
             let conditions = [
-                selector.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                text.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                text_gone.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                selector
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()),
+                text.as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()),
+                text_gone
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()),
                 url.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                script.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                script
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()),
             ];
             if conditions.iter().filter(|set| **set).count() != 1 {
                 problems.push(
@@ -404,7 +424,10 @@ pub fn validate_action_semantics(action: &Action) -> Vec<String> {
                 problems.push("wait_for state only applies together with selector".to_string());
             }
             if let Some(state) = state {
-                if !matches!(state.as_str(), "visible" | "hidden" | "attached" | "detached") {
+                if !matches!(
+                    state.as_str(),
+                    "visible" | "hidden" | "attached" | "detached"
+                ) {
                     problems.push(format!(
                         "wait_for state `{state}` must be visible, hidden, attached or detached"
                     ));
@@ -552,7 +575,10 @@ mod tests {
     #[test]
     fn parse_error_names_what_was_wrong_instead_of_panicking() {
         let err = parse_action_list("I cannot do that.").unwrap_err();
-        assert!(format!("{err:#}").to_lowercase().contains("json"), "{err:#}");
+        assert!(
+            format!("{err:#}").to_lowercase().contains("json"),
+            "{err:#}"
+        );
         let err = parse_action_list("{\"thought\":\"t\"}").unwrap_err();
         assert!(format!("{err:#}").contains("actions"), "{err:#}");
         let err = parse_action_list("{\"actions\":[{\"action\":\"fly\"}]}").unwrap_err();
@@ -582,10 +608,9 @@ mod tests {
 
     #[test]
     fn rejects_closing_the_last_tab() {
-        let actions = parse_action_list(
-            "{\"thought\":\"t\",\"actions\":[{\"action\":\"tab_close\"}]}",
-        )
-        .unwrap();
+        let actions =
+            parse_action_list("{\"thought\":\"t\",\"actions\":[{\"action\":\"tab_close\"}]}")
+                .unwrap();
         let problems = validate_actions(&actions, &refs(&[]), &refs(&["t1"]));
         assert!(problems[0].contains("last tab"), "{problems:?}");
     }
@@ -597,7 +622,11 @@ mod tests {
         )
         .unwrap();
         let problems = validate_actions(&actions, &refs(&[]), &refs(&["t1", "t2"]));
-        assert_eq!(problems.len(), 1, "closing the active tab is legal: {problems:?}");
+        assert_eq!(
+            problems.len(),
+            1,
+            "closing the active tab is legal: {problems:?}"
+        );
         assert!(problems[0].contains("t7"), "{problems:?}");
         let ok = parse_action_list(
             "{\"thought\":\"t\",\"actions\":[{\"action\":\"tab_switch\",\"tab_id\":\"t2\"},{\"action\":\"tab_close\",\"tab_id\":\"t2\"}]}",
@@ -628,9 +657,10 @@ mod tests {
 
     #[test]
     fn rejects_an_absurd_wait() {
-        let actions =
-            parse_action_list("{\"thought\":\"t\",\"actions\":[{\"action\":\"wait\",\"ms\":900000}]}")
-                .unwrap();
+        let actions = parse_action_list(
+            "{\"thought\":\"t\",\"actions\":[{\"action\":\"wait\",\"ms\":900000}]}",
+        )
+        .unwrap();
         let problems = validate_actions(&actions, &refs(&[]), &refs(&[]));
         assert!(problems[0].contains("ms"), "{problems:?}");
     }
@@ -669,10 +699,9 @@ mod tests {
 
     #[test]
     fn rejects_a_ref_used_as_a_read_selector() {
-        let actions = parse_action_list(
-            "{\"actions\":[{\"action\":\"read\",\"selector\":\"@e3\"}]}",
-        )
-        .unwrap();
+        let actions =
+            parse_action_list("{\"actions\":[{\"action\":\"read\",\"selector\":\"@e3\"}]}")
+                .unwrap();
         let problems = validate_actions(&actions, &refs(&["e3"]), &refs(&[]));
         assert!(problems[0].contains("CSS"), "{problems:?}");
     }

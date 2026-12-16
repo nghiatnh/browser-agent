@@ -49,7 +49,9 @@ impl FixtureServer {
 }
 
 fn serve_http(stream: &mut TcpStream, root: &Path) {
-    let Ok(clone) = stream.try_clone() else { return };
+    let Ok(clone) = stream.try_clone() else {
+        return;
+    };
     let mut reader = BufReader::new(clone);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
@@ -114,13 +116,7 @@ impl TestEnv {
     }
 
     fn spawn_mcp(&self, extra: &[String]) -> McpChild {
-        McpChild::spawn(
-            self.work.path(),
-            &self.sock,
-            &self.home,
-            SESSION,
-            extra,
-        )
+        McpChild::spawn(self.work.path(), &self.sock, &self.home, SESSION, extra)
     }
 
     fn browser_bin(&self) -> PathBuf {
@@ -167,13 +163,7 @@ struct McpChild {
 }
 
 impl McpChild {
-    fn spawn(
-        work: &Path,
-        sock: &Path,
-        home: &Path,
-        session: &str,
-        extra: &[String],
-    ) -> Self {
+    fn spawn(work: &Path, sock: &Path, home: &Path, session: &str, extra: &[String]) -> Self {
         let log_file = work.join(format!("mcp-{session}.log"));
         let browser_bin = manifest_dir().join("bin/agent-browser");
         let chrome = match std::env::var("BG_CHROME") {
@@ -254,16 +244,14 @@ impl McpChild {
             "method": method,
             "params": params
         }));
-        loop {
-            let line = self.read_line();
-            let trimmed = line.trim();
-            let value: Value = serde_json::from_str(trimmed)
-                .unwrap_or_else(|err| panic!("bad MCP stdout line `{trimmed}`: {err}"));
-            if value.get("id") == Some(&json!(id)) {
-                return value;
-            }
-            panic!("unexpected MCP message while waiting for id {id}: {value}");
+        let line = self.read_line();
+        let trimmed = line.trim();
+        let value: Value = serde_json::from_str(trimmed)
+            .unwrap_or_else(|err| panic!("bad MCP stdout line `{trimmed}`: {err}"));
+        if value.get("id") == Some(&json!(id)) {
+            return value;
         }
+        panic!("unexpected MCP message while waiting for id {id}: {value}");
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -286,19 +274,13 @@ impl McpChild {
     }
 
     fn tool(&mut self, name: &str, args: Value) -> (String, bool, Vec<Value>) {
-        let response = self.call(
-            "tools/call",
-            json!({"name": name, "arguments": args}),
-        );
+        let response = self.call("tools/call", json!({"name": name, "arguments": args}));
         assert!(
             response.get("error").is_none(),
             "protocol error calling {name}: {response}"
         );
         let result = &response["result"];
-        let content = result["content"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let content = result["content"].as_array().cloned().unwrap_or_default();
         let text = content
             .iter()
             .filter_map(|block| block.get("text").and_then(Value::as_str))
@@ -394,7 +376,10 @@ fn mcp_core_browser_tools_work_on_fixtures() {
     let nav = mcp.ok("browser_navigate", json!({"url": form_url}));
     assert!(nav.contains("navigate ok"), "{nav}");
     assert!(nav.contains("127.0.0.1"), "{nav}");
-    assert!(nav.contains("DOM ("), "first navigation must show the full tree: {nav}");
+    assert!(
+        nav.contains("DOM ("),
+        "first navigation must show the full tree: {nav}"
+    );
     let first = find_ref_in_text(&nav, "first name");
     let last = find_ref_in_text(&nav, "last name");
     let country = find_ref_in_text(&nav, "country");
@@ -405,10 +390,7 @@ fn mcp_core_browser_tools_work_on_fixtures() {
 
     mcp.ok("browser_fill", json!({"ref": first, "text": "Ada"}));
     mcp.ok("browser_fill", json!({"ref": last, "text": "Lovelace"}));
-    mcp.ok(
-        "browser_select",
-        json!({"ref": country, "value": "Japan"}),
-    );
+    mcp.ok("browser_select", json!({"ref": country, "value": "Japan"}));
     let click = mcp.ok("browser_click", json!({"ref": submit}));
     assert!(click.contains("click ok"), "{click}");
 
@@ -434,7 +416,10 @@ fn mcp_core_browser_tools_work_on_fixtures() {
         "browser_wait_for",
         json!({"text": "Catalog loaded", "timeout_ms": 5000}),
     );
-    assert!(waited.contains("wait_for") && waited.contains("ok"), "{waited}");
+    assert!(
+        waited.contains("wait_for") && waited.contains("ok"),
+        "{waited}"
+    );
     let catalog = mcp.ok("browser_read", json!({}));
     assert!(
         catalog.contains("Northwind Atlas"),
@@ -508,10 +493,7 @@ fn mcp_cookies_storage_state_and_persistence() {
         json!({"action": "set", "key": "theme", "value": "dark"}),
     );
     assert!(set.contains("storage set ok"), "{set}");
-    let value = mcp.ok(
-        "browser_storage",
-        json!({"action": "get", "key": "theme"}),
-    );
+    let value = mcp.ok("browser_storage", json!({"action": "get", "key": "theme"}));
     assert_eq!(value.trim(), "dark");
     let all = mcp.ok("browser_storage", json!({"action": "get"}));
     assert!(all.contains("theme") && all.contains("dark"), "{all}");
@@ -537,7 +519,10 @@ fn mcp_cookies_storage_state_and_persistence() {
         show.contains("sid") && show.contains(env.server.origin()),
         "{show}"
     );
-    assert!(!show.contains("persist-token"), "cookie value leaked: {show}");
+    assert!(
+        !show.contains("persist-token"),
+        "cookie value leaked: {show}"
+    );
     assert!(!show.contains("dark"), "storage value leaked: {show}");
 
     mcp.ok("browser_cookies", json!({"action": "clear"}));
@@ -552,10 +537,7 @@ fn mcp_cookies_storage_state_and_persistence() {
     assert!(loaded.contains("state loaded: e2e-auth"), "{loaded}");
     let got = mcp.ok("browser_cookies", json!({"action": "get"}));
     assert!(got.contains("persist-token"), "cookie not restored: {got}");
-    let value = mcp.ok(
-        "browser_storage",
-        json!({"action": "get", "key": "theme"}),
-    );
+    let value = mcp.ok("browser_storage", json!({"action": "get", "key": "theme"}));
     assert_eq!(value.trim(), "dark", "localStorage not restored");
     mcp.finish();
 
@@ -608,7 +590,10 @@ fn mcp_storage_state_flag_preloads_cookies_and_storage() {
     let form_url = env.server.url("/form.html");
     mcp.ok("browser_navigate", json!({"url": form_url}));
     let cookie = mcp.ok("browser_eval", json!({"script": "document.cookie"}));
-    assert!(cookie.contains("pre=loaded"), "cookie not preloaded: {cookie}");
+    assert!(
+        cookie.contains("pre=loaded"),
+        "cookie not preloaded: {cookie}"
+    );
     let pref = mcp.ok(
         "browser_eval",
         json!({"script": "localStorage.getItem('pref')"}),
@@ -680,7 +665,10 @@ fn mcp_auth_vault_tools_list_show_delete() {
         "browser_auth",
         json!({"action": "show", "name": "e2e-profile"}),
     );
-    assert!(show.contains("e2e-profile") && show.contains("Ada"), "{show}");
+    assert!(
+        show.contains("e2e-profile") && show.contains("Ada"),
+        "{show}"
+    );
     assert!(
         !show.contains("super-secret-pass"),
         "auth show must not expose passwords: {show}"

@@ -71,9 +71,7 @@ where
             }
             IncomingMessage::Request { id, method, params } => match method.as_str() {
                 "initialize" => {
-                    let requested = params
-                        .get("protocolVersion")
-                        .and_then(Value::as_str);
+                    let requested = params.get("protocolVersion").and_then(Value::as_str);
                     let _ = out_tx
                         .send(ok_response(id, initialize_result(requested)))
                         .await;
@@ -99,11 +97,7 @@ where
                             .is_err()
                         {
                             let _ = out_tx
-                                .send(error_response(
-                                    response_id,
-                                    -32603,
-                                    "tool worker stopped",
-                                ))
+                                .send(error_response(response_id, -32603, "tool worker stopped"))
                                 .await;
                         }
                     }

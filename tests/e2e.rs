@@ -6,7 +6,7 @@
 
 use browser_agent::agent::Driver;
 use browser_agent::browser::BrowserDriver;
-use browser_agent::config::{effective_env, Config, LlmEndpoint, EnvMap};
+use browser_agent::config::{effective_env, Config, EnvMap, LlmEndpoint};
 use browser_agent::llm::Action;
 use browser_agent::observation::{Observation, TreeDelta};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,11 @@ fn endpoint(env: &EnvMap, prefix: &str) -> LlmEndpoint {
             &format!("{prefix}_BASE_URL"),
             &env_or(env, "DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
         ),
-        api_key: env_or(env, &format!("{prefix}_API_KEY"), &env_or(env, "DEEPSEEK_API_KEY", "")),
+        api_key: env_or(
+            env,
+            &format!("{prefix}_API_KEY"),
+            &env_or(env, "DEEPSEEK_API_KEY", ""),
+        ),
         model: env_or(
             env,
             &format!("{prefix}_MODEL"),
@@ -73,7 +77,10 @@ async fn driver() -> Option<(tempfile::TempDir, BrowserDriver)> {
     let work = tempfile::tempdir().unwrap();
     let cfg = config(work.path(), &effective_env());
     if !cfg.browser_bin.is_file() {
-        panic!("{} is missing; run ./install.sh first", cfg.browser_bin.display());
+        panic!(
+            "{} is missing; run ./install.sh first",
+            cfg.browser_bin.display()
+        );
     }
     let driver = BrowserDriver::connect_in(work.path(), &cfg)
         .await
@@ -114,7 +121,11 @@ async fn fills_the_form_fixture_and_reads_the_result() {
     assert!(navigate.url_changed);
 
     let observation = driver.observe(true).await.unwrap();
-    assert!(observation.url.starts_with("file://"), "{}", observation.url);
+    assert!(
+        observation.url.starts_with("file://"),
+        "{}",
+        observation.url
+    );
     assert!(
         !observation.tabs.is_empty(),
         "an observation must carry the tab list in the same round trip"

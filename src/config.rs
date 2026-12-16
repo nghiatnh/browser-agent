@@ -13,7 +13,11 @@ pub const CHROME_DEFAULT: &str = "/usr/bin/google-chrome";
 pub type EnvMap = HashMap<String, String>;
 
 #[derive(Debug, Clone, Parser, Default)]
-#[command(name = "browser-agent", version, about = "DeepSeek agent CLI driving agent-browser")]
+#[command(
+    name = "browser-agent",
+    version,
+    about = "DeepSeek agent CLI driving agent-browser"
+)]
 pub struct Cli {
     /// Task in natural language.
     #[arg(short, long)]
@@ -55,7 +59,11 @@ impl Cli {
 }
 
 #[derive(Debug, Clone, Parser, Default)]
-#[command(name = "browser-agent mcp", version, about = "MCP stdio server driving agent-browser")]
+#[command(
+    name = "browser-agent mcp",
+    version,
+    about = "MCP stdio server driving agent-browser"
+)]
 pub struct McpCli {
     /// agent-browser session name (one daemon + one Chrome profile per session).
     #[arg(long)]
@@ -121,7 +129,11 @@ pub struct Config {
 
 impl Config {
     pub fn from_cli(cli: Cli, env: EnvMap) -> Result<Self> {
-        let env_str = |key: &str| env.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let env_str = |key: &str| {
+            env.get(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
 
         let prompt = cli
             .prompt
@@ -134,8 +146,9 @@ impl Config {
         let base_url = env_str("DEEPSEEK_BASE_URL")
             .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string());
         let model = env_str("DEEPSEEK_MODEL").unwrap_or_else(|| "deepseek-chat".to_string());
-        let api_key = env_str("DEEPSEEK_API_KEY")
-            .ok_or_else(|| anyhow::anyhow!("DEEPSEEK_API_KEY is not set (flag, env or .env file)"))?;
+        let api_key = env_str("DEEPSEEK_API_KEY").ok_or_else(|| {
+            anyhow::anyhow!("DEEPSEEK_API_KEY is not set (flag, env or .env file)")
+        })?;
 
         let brain = LlmEndpoint {
             base_url: base_url.clone(),
@@ -244,11 +257,7 @@ fn resolve_browser_binary(explicit: Option<&Path>, env: &EnvMap, cwd: &Path) -> 
 }
 
 /// First existing binary among `--agent-browser`, `BG_BINARY`, `./bin/agent-browser`.
-pub fn resolve_binary(
-    explicit: Option<&Path>,
-    env: &EnvMap,
-    local_bin: &Path,
-) -> Option<PathBuf> {
+pub fn resolve_binary(explicit: Option<&Path>, env: &EnvMap, local_bin: &Path) -> Option<PathBuf> {
     if let Some(path) = explicit.filter(|path| path.is_file()) {
         return Some(path.to_path_buf());
     }
@@ -367,8 +376,14 @@ mod tests {
 
     #[test]
     fn missing_prompt_is_an_error() {
-        let err = Config::from_cli(Cli { prompt: None, ..Cli::default_stub() }, deepseek())
-            .unwrap_err();
+        let err = Config::from_cli(
+            Cli {
+                prompt: None,
+                ..Cli::default_stub()
+            },
+            deepseek(),
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("prompt"));
     }
 
@@ -404,10 +419,7 @@ mod tests {
         let bin = dir.path().join("agent-browser");
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         let path_var = format!("/nonexistent:{}", dir.path().display());
-        assert_eq!(
-            find_in_path("agent-browser", Some(&path_var)),
-            Some(bin)
-        );
+        assert_eq!(find_in_path("agent-browser", Some(&path_var)), Some(bin));
         assert_eq!(find_in_path("agent-browser", Some("/nonexistent")), None);
     }
 

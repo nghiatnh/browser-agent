@@ -500,9 +500,9 @@ fn parse_delta(snapshot: &Value, force_full: bool) -> Result<TreeDelta> {
                 }
                 "unchanged" => Ok(TreeDelta::Unchanged),
                 "delta" => {
-                    let change = map.get("treeChange").ok_or_else(|| {
-                        anyhow::anyhow!("delta snapshot has no `treeChange`")
-                    })?;
+                    let change = map
+                        .get("treeChange")
+                        .ok_or_else(|| anyhow::anyhow!("delta snapshot has no `treeChange`"))?;
                     let start_line = change
                         .get("startLine")
                         .and_then(Value::as_u64)
@@ -663,7 +663,10 @@ mod tests {
             false,
         );
         let err = parsed.unwrap_err();
-        assert!(format!("{err:#}").contains("line"), "parse must not swallow a bad hunk: {err:#}");
+        assert!(
+            format!("{err:#}").contains("line"),
+            "parse must not swallow a bad hunk: {err:#}"
+        );
     }
 
     #[test]
@@ -714,7 +717,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(obs.delta, TreeDelta::Full(vec!["- link \"A\" [ref=e1]".to_string()]));
+        assert_eq!(
+            obs.delta,
+            TreeDelta::Full(vec!["- link \"A\" [ref=e1]".to_string()])
+        );
     }
 
     #[test]
@@ -767,8 +773,8 @@ mod tests {
 
     #[test]
     fn missing_url_and_tabs_become_a_note_not_an_error() {
-        let obs = Observation::parse(&json!({"snapshot": "- link \"A\" [ref=e1]"}), &[], false)
-            .unwrap();
+        let obs =
+            Observation::parse(&json!({"snapshot": "- link \"A\" [ref=e1]"}), &[], false).unwrap();
         assert!(obs.note.as_deref().unwrap_or("").contains("url"));
         assert!(obs.tabs.is_empty());
     }
@@ -793,13 +799,17 @@ mod tests {
     #[test]
     fn tabs_block_marks_the_active_tab() {
         let text = obs_with(TreeDelta::Unchanged, prev_fixture()).render_for_prompt(Some(1));
-        assert!(text.contains("* [t1] Example"), "active tab must be starred: {text}");
+        assert!(
+            text.contains("* [t1] Example"),
+            "active tab must be starred: {text}"
+        );
         assert!(text.contains("  [t2] Docs"), "{text}");
     }
 
     #[test]
     fn full_tree_is_rendered_with_its_line_count() {
-        let text = obs_with(TreeDelta::Full(prev_fixture()), prev_fixture()).render_for_prompt(None);
+        let text =
+            obs_with(TreeDelta::Full(prev_fixture()), prev_fixture()).render_for_prompt(None);
         assert!(text.contains("DOM (2 lines)"), "{text}");
         assert!(text.contains("- link \"B\" @e2"), "{text}");
     }
@@ -837,7 +847,10 @@ mod tests {
         .unwrap();
         assert_eq!(obs.removed, vec!["- link \"B\" [ref=e2]".to_string()]);
         let text = obs.render_for_prompt(Some(1));
-        assert!(text.contains("- link \"B\" @e2"), "the model must see what vanished: {text}");
+        assert!(
+            text.contains("- link \"B\" @e2"),
+            "the model must see what vanished: {text}"
+        );
     }
 
     #[test]
@@ -867,7 +880,10 @@ mod tests {
             first_ref("- combobox \"Country\" [expanded=false, ref=e6]: Vietnam").as_deref(),
             Some("e6")
         );
-        assert_eq!(first_ref("- heading \"x\" [level=1, ref=e1]").as_deref(), Some("e1"));
+        assert_eq!(
+            first_ref("- heading \"x\" [level=1, ref=e1]").as_deref(),
+            Some("e1")
+        );
         assert_eq!(first_ref("- paragraph"), None);
     }
 
@@ -878,7 +894,7 @@ mod tests {
             "- link \"B\" [ref=e2]".to_string(),
             "- link \"C\" [ref=e3]".to_string(),
         ];
-        let next = vec![
+        let next = [
             "- link \"A\" [ref=e1]".to_string(),
             "- link \"B2\" [ref=e4]".to_string(),
             "- link \"C\" [ref=e3]".to_string(),
@@ -890,12 +906,19 @@ mod tests {
         )
         .unwrap();
         obs.refine_full_with_previous(&prev);
-        assert!(matches!(obs.delta, TreeDelta::Diff { .. }), "{:?}", obs.delta);
+        assert!(
+            matches!(obs.delta, TreeDelta::Diff { .. }),
+            "{:?}",
+            obs.delta
+        );
         let text = obs.render_for_prompt(Some(2));
         assert!(text.contains("DOM CHANGE since step 2"), "{text}");
         assert!(text.contains("- link \"B\" @e2"), "{text}");
         assert!(text.contains("- link \"B2\" @e4"), "{text}");
-        assert!(!text.contains("- link \"A\""), "unchanged lines stay out: {text}");
+        assert!(
+            !text.contains("- link \"A\""),
+            "unchanged lines stay out: {text}"
+        );
     }
 
     #[test]
@@ -914,7 +937,7 @@ mod tests {
     #[test]
     fn client_keeps_a_full_tree_when_the_page_is_new() {
         let prev = prev_fixture();
-        let next = vec![
+        let next = [
             "- heading \"New page\" [ref=e9]".to_string(),
             "- button \"Go\" [ref=e10]".to_string(),
         ];
@@ -962,8 +985,14 @@ mod tests {
         let rendered = obs.render_for_prompt(Some(1));
         assert!(rendered.contains("version_id=v6"), "{rendered}");
         assert!(rendered.contains("tab=analysis"), "{rendered}");
-        assert!(rendered.contains("params=N4IgbgpgTgzglgewHYgFzgGw…"), "{rendered}");
-        assert!(!rendered.contains("&params=N4IgbgpgTgzglgewHYgFzgGwgDQhh"), "{rendered}");
+        assert!(
+            rendered.contains("params=N4IgbgpgTgzglgewHYgFzgGw…"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("&params=N4IgbgpgTgzglgewHYgFzgGwgDQhh"),
+            "{rendered}"
+        );
     }
 
     #[test]

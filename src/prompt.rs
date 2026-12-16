@@ -33,9 +33,8 @@ Actions:
             "- {\"action\":\"look\",\"question\":\"what does the banner say?\"}   screenshot analysed by vision; read visible text with read first; use look for images, canvas, charts or what the DOM does not explain\n",
         );
     } else {
-        prompt.push_str(
-            "- look is off for this run: work from the tree, `read` and `eval` only.\n",
-        );
+        prompt
+            .push_str("- look is off for this run: work from the tree, `read` and `eval` only.\n");
     }
     prompt.push_str(LOOK_TAIL);
     prompt
@@ -78,9 +77,7 @@ pub fn build_user_prompt(
     }
     out.push_str(&format!("STEP {step}\n"));
     out.push_str(&obs.render_for_prompt(previous_prompt_step));
-    out.push_str(
-        "\nReply with one JSON object: {\"thought\": \"...\", \"actions\": [...]}\n",
-    );
+    out.push_str("\nReply with one JSON object: {\"thought\": \"...\", \"actions\": [...]}\n");
     out
 }
 
@@ -110,12 +107,32 @@ mod tests {
     fn system_prompt_lists_the_actions_including_a_full_snapshot() {
         let prompt = system_prompt(true);
         assert!(prompt.contains("snapshot"), "{prompt}");
-        assert!(prompt.contains("full:true"), "the escape hatch must be visible: {prompt}");
+        assert!(
+            prompt.contains("full:true"),
+            "the escape hatch must be visible: {prompt}"
+        );
         for action in [
-            "navigate", "click", "fill", "press", "select", "scroll", "back", "wait", "read",
-            "eval", "tab_new", "tab_list", "tab_switch", "tab_close", "look", "finish",
+            "navigate",
+            "click",
+            "fill",
+            "press",
+            "select",
+            "scroll",
+            "back",
+            "wait",
+            "read",
+            "eval",
+            "tab_new",
+            "tab_list",
+            "tab_switch",
+            "tab_close",
+            "look",
+            "finish",
         ] {
-            assert!(prompt.contains(action), "missing `{action}` in the system prompt");
+            assert!(
+                prompt.contains(action),
+                "missing `{action}` in the system prompt"
+            );
         }
     }
 
@@ -124,10 +141,22 @@ mod tests {
         let prompt = system_prompt(true);
         assert!(prompt.contains("still valid"), "{prompt}");
         assert!(prompt.to_lowercase().contains("navigate"), "{prompt}");
-        assert!(prompt.contains("Actions run in order"), "batch rules: {prompt}");
-        assert!(prompt.contains("Never invent"), "no-invented-numbers rule: {prompt}");
-        assert!(prompt.contains("wait_for"), "condition waits must be advertised: {prompt}");
-        assert!(!prompt.contains("\"action\":\"wait\","), "raw ms waits are gone: {prompt}");
+        assert!(
+            prompt.contains("Actions run in order"),
+            "batch rules: {prompt}"
+        );
+        assert!(
+            prompt.contains("Never invent"),
+            "no-invented-numbers rule: {prompt}"
+        );
+        assert!(
+            prompt.contains("wait_for"),
+            "condition waits must be advertised: {prompt}"
+        );
+        assert!(
+            !prompt.contains("\"action\":\"wait\","),
+            "raw ms waits are gone: {prompt}"
+        );
     }
 
     #[test]
@@ -135,7 +164,10 @@ mod tests {
         let off = system_prompt(false);
         assert!(!off.contains("\"action\":\"look\""), "{off}");
         assert!(off.contains("look is off"), "{off}");
-        assert!(system_prompt(true).contains("\"action\":\"look\""), "look must be listed when on");
+        assert!(
+            system_prompt(true).contains("\"action\":\"look\""),
+            "look must be listed when on"
+        );
     }
 
     #[test]
@@ -167,7 +199,10 @@ mod tests {
             &[],
         );
         assert!(text.contains("DOM CHANGE since step 1"), "{text}");
-        assert!(!text.contains("delta"), "keep jargon out of the model's way: {text}");
+        assert!(
+            !text.contains("delta"),
+            "keep jargon out of the model's way: {text}"
+        );
         assert!(text.contains("still valid"), "{text}");
     }
 }

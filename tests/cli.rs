@@ -22,11 +22,22 @@ fn a_missing_browser_binary_exits_2_with_an_empty_stdout() {
         .env("AGENT_BROWSER_SOCKET_DIR", dir.path())
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.stdout.is_empty(), "stdout must stay empty on failure");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("agent-browser"), "the message must name the binary: {stderr}");
-    assert!(stderr.contains("install.sh"), "the message must say how to fix it: {stderr}");
+    assert!(
+        stderr.contains("agent-browser"),
+        "the message must name the binary: {stderr}"
+    );
+    assert!(
+        stderr.contains("install.sh"),
+        "the message must say how to fix it: {stderr}"
+    );
 }
 
 #[test]
@@ -66,7 +77,14 @@ fn help_documents_the_flags_without_touching_stdout_contract() {
     let out = bin().arg("--help").output().unwrap();
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
-    for flag in ["--prompt", "--max-steps", "--timeout-secs", "--headed", "--look", "--log-file"] {
+    for flag in [
+        "--prompt",
+        "--max-steps",
+        "--timeout-secs",
+        "--headed",
+        "--look",
+        "--log-file",
+    ] {
         assert!(help.contains(flag), "`{flag}` missing from --help: {help}");
     }
 }
@@ -121,7 +139,9 @@ fn mcp_handshake_and_tools_list_need_no_api_key_or_daemon() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<serde_json::Value> = stdout
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("bad line `{line}`: {err}")))
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|err| panic!("bad line `{line}`: {err}"))
+        })
         .collect();
     assert_eq!(lines.len(), 2, "stdout: {stdout}");
     assert_eq!(lines[0]["id"], 1);

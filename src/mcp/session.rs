@@ -52,21 +52,22 @@ impl McpSession {
                     &self.cfg.browser.session,
                 )?);
             }
-            let mut driver =
-                match BrowserDriver::connect_with(&self.socket_dir, &self.cfg.browser, None).await
-                {
-                    Ok(driver) => driver,
-                    Err(err) => {
-                        self.lock = None;
-                        return Err(err);
-                    }
-                };
+            let mut driver = match BrowserDriver::connect_with(
+                &self.socket_dir,
+                &self.cfg.browser,
+                None,
+            )
+            .await
+            {
+                Ok(driver) => driver,
+                Err(err) => {
+                    self.lock = None;
+                    return Err(err);
+                }
+            };
             if let Some(path) = &storage_state {
                 let reply = match driver
-                    .raw_call(
-                        "state_load",
-                        json!({ "path": path.to_string_lossy() }),
-                    )
+                    .raw_call("state_load", json!({ "path": path.to_string_lossy() }))
                     .await
                 {
                     Ok(reply) => reply,
@@ -132,10 +133,11 @@ impl McpSession {
             DecodedCall::Screenshot { full_page } => {
                 let index = self.screenshot_count;
                 self.screenshot_count += 1;
-                let path = self.cfg.browser.screenshot_dir.join(format!(
-                    "shot-{}-{index}.jpg",
-                    std::process::id()
-                ));
+                let path = self
+                    .cfg
+                    .browser
+                    .screenshot_dir
+                    .join(format!("shot-{}-{index}.jpg", std::process::id()));
                 let bytes = {
                     let driver = self.ensure_driver().await?;
                     driver.capture_screenshot(&path, full_page).await?
@@ -183,8 +185,8 @@ impl McpSession {
                         .get("cookies")
                         .cloned()
                         .unwrap_or_else(|| json!([]));
-                    let text = serde_json::to_string_pretty(&cookies)
-                        .context("formatting cookies")?;
+                    let text =
+                        serde_json::to_string_pretty(&cookies).context("formatting cookies")?;
                     Ok(ToolOutcome::text(text))
                 }
                 CookieOp::Set { cookie } => {
@@ -237,8 +239,8 @@ impl McpSession {
                             .get("data")
                             .cloned()
                             .unwrap_or_else(|| json!({}));
-                        let text = serde_json::to_string_pretty(&data)
-                            .context("formatting storage")?;
+                        let text =
+                            serde_json::to_string_pretty(&data).context("formatting storage")?;
                         Ok(ToolOutcome::text(text))
                     }
                 }
@@ -292,10 +294,7 @@ impl McpSession {
                     let lines: Vec<String> = profiles
                         .iter()
                         .map(|profile| {
-                            let name = profile
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("?");
+                            let name = profile.get("name").and_then(Value::as_str).unwrap_or("?");
                             let username = profile
                                 .get("username")
                                 .and_then(Value::as_str)
@@ -307,20 +306,14 @@ impl McpSession {
                     Ok(ToolOutcome::text(lines.join("\n")))
                 }
                 AuthOp::Show { name } => {
-                    let reply = self
-                        .raw_reply("auth_show", json!({ "name": name }))
-                        .await?;
+                    let reply = self.raw_reply("auth_show", json!({ "name": name })).await?;
                     if !reply.success {
                         return Ok(ToolOutcome::error(format!(
                             "auth show failed: {}",
                             reply.error_text()
                         )));
                     }
-                    let profile = reply
-                        .data()
-                        .get("profile")
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let profile = reply.data().get("profile").cloned().unwrap_or(Value::Null);
                     let text = serde_json::to_string_pretty(&profile)
                         .context("formatting auth profile")?;
                     Ok(ToolOutcome::text(text))
@@ -376,10 +369,7 @@ impl McpSession {
                     )));
                 }
                 let reply = self
-                    .raw_reply(
-                        "state_save",
-                        json!({ "path": path.to_string_lossy() }),
-                    )
+                    .raw_reply("state_save", json!({ "path": path.to_string_lossy() }))
                     .await?;
                 if !reply.success {
                     return Ok(ToolOutcome::error(format!(
@@ -390,10 +380,9 @@ impl McpSession {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    if let Err(err) = std::fs::set_permissions(
-                        &path,
-                        std::fs::Permissions::from_mode(0o600),
-                    ) {
+                    if let Err(err) =
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    {
                         return Ok(ToolOutcome::error(format!(
                             "setting permissions on {} failed: {err}",
                             path.display()
@@ -414,10 +403,7 @@ impl McpSession {
                     )));
                 }
                 let reply = self
-                    .raw_reply(
-                        "state_load",
-                        json!({ "path": path.to_string_lossy() }),
-                    )
+                    .raw_reply("state_load", json!({ "path": path.to_string_lossy() }))
                     .await?;
                 if !reply.success {
                     return Ok(ToolOutcome::error(format!(
@@ -447,8 +433,7 @@ impl McpSession {
                             if path.extension().and_then(|ext| ext.to_str()) == Some("json")
                                 && path.is_file()
                             {
-                                if let Some(name) =
-                                    path.file_name().and_then(|name| name.to_str())
+                                if let Some(name) = path.file_name().and_then(|name| name.to_str())
                                 {
                                     names.push(name.to_string());
                                 }

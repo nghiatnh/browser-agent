@@ -52,8 +52,7 @@ pub trait ToolExecutor: Send {
     async fn call_tool(&mut self, name: &str, args: Value) -> ToolOutcome;
 }
 
-const REF_PROP: &str =
-    "Element ref from browser_snapshot, e.g. @e12 (e12 is also accepted).";
+const REF_PROP: &str = "Element ref from browser_snapshot, e.g. @e12 (e12 is also accepted).";
 
 fn object_schema(properties: Value, required: &[&str]) -> Value {
     json!({
@@ -254,9 +253,18 @@ pub enum CookieOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StorageOp {
-    Get { kind: String, key: Option<String> },
-    Set { kind: String, key: String, value: String },
-    Clear { kind: String },
+    Get {
+        kind: String,
+        key: Option<String>,
+    },
+    Set {
+        kind: String,
+        key: String,
+        value: String,
+    },
+    Clear {
+        kind: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,13 +278,17 @@ pub enum StateOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthOp {
     List,
-    Show { name: String },
+    Show {
+        name: String,
+    },
     Login {
         name: String,
         url: Option<String>,
         no_navigate: bool,
     },
-    Delete { name: String },
+    Delete {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,9 +362,7 @@ pub fn decode_tool_call(name: &str, args: &Value) -> Result<DecodedCall, String>
                 Some(Value::Number(number)) => number
                     .as_f64()
                     .filter(|value| value.is_finite())
-                    .ok_or_else(|| {
-                        format!("{name}.delta_y must be a finite number")
-                    })?,
+                    .ok_or_else(|| format!("{name}.delta_y must be a finite number"))?,
                 Some(_) => return Err(format!("{name}.delta_y must be a finite number")),
                 None => return Err(format!("{name}.delta_y is required")),
             };
@@ -494,9 +504,7 @@ fn decode_cookies(name: &str, map: &Map<String, Value>) -> Result<DecodedCall, S
             }
             if let Some(same_site) = optional_string(name, map, "same_site")? {
                 if !matches!(same_site.as_str(), "Strict" | "Lax" | "None") {
-                    return Err(format!(
-                        "{name}.same_site must be Strict, Lax or None"
-                    ));
+                    return Err(format!("{name}.same_site must be Strict, Lax or None"));
                 }
                 cookie.insert("sameSite".to_string(), json!(same_site));
             }
@@ -690,11 +698,7 @@ fn into_action(action: Action) -> Result<DecodedCall, String> {
     }
 }
 
-fn reject_unknown(
-    name: &str,
-    map: &Map<String, Value>,
-    allowed: &[&str],
-) -> Result<(), String> {
+fn reject_unknown(name: &str, map: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("{name}: unknown argument `{key}`"));
@@ -828,11 +832,16 @@ mod tests {
     fn decode_maps_core_tools_to_expected_actions() {
         assert_eq!(
             decode_tool_call("browser_click", &json!({"ref": "e12"})).unwrap(),
-            DecodedCall::Action(Action::Click { element: "e12".into() })
+            DecodedCall::Action(Action::Click {
+                element: "e12".into()
+            })
         );
         assert_eq!(
-            decode_tool_call("browser_type", &json!({"ref": "@e2", "text": "x", "submit": true}))
-                .unwrap(),
+            decode_tool_call(
+                "browser_type",
+                &json!({"ref": "@e2", "text": "x", "submit": true})
+            )
+            .unwrap(),
             DecodedCall::Action(Action::TypeText {
                 element: "@e2".into(),
                 text: "x".into(),
@@ -865,11 +874,15 @@ mod tests {
         );
         assert_eq!(
             decode_tool_call("browser_read", &json!({"selector": ".x"})).unwrap(),
-            DecodedCall::Action(Action::Read { selector: Some(".x".into()) })
+            DecodedCall::Action(Action::Read {
+                selector: Some(".x".into())
+            })
         );
         assert_eq!(
             decode_tool_call("browser_navigate", &json!({"url": "https://example.com"})).unwrap(),
-            DecodedCall::Action(Action::Navigate { url: "https://example.com".into() })
+            DecodedCall::Action(Action::Navigate {
+                url: "https://example.com".into()
+            })
         );
         assert_eq!(
             decode_tool_call("browser_navigate_back", &json!({})).unwrap(),
@@ -877,19 +890,29 @@ mod tests {
         );
         assert_eq!(
             decode_tool_call("browser_fill", &json!({"ref": "@e1", "text": "Ada"})).unwrap(),
-            DecodedCall::Action(Action::Fill { element: "@e1".into(), text: "Ada".into() })
+            DecodedCall::Action(Action::Fill {
+                element: "@e1".into(),
+                text: "Ada".into()
+            })
         );
         assert_eq!(
             decode_tool_call("browser_select", &json!({"ref": "@e1", "value": "JP"})).unwrap(),
-            DecodedCall::Action(Action::Select { element: "@e1".into(), value: "JP".into() })
+            DecodedCall::Action(Action::Select {
+                element: "@e1".into(),
+                value: "JP".into()
+            })
         );
         assert_eq!(
             decode_tool_call("browser_press", &json!({"key": "Enter"})).unwrap(),
-            DecodedCall::Action(Action::Press { key: "Enter".into() })
+            DecodedCall::Action(Action::Press {
+                key: "Enter".into()
+            })
         );
         assert_eq!(
             decode_tool_call("browser_eval", &json!({"script": "document.title"})).unwrap(),
-            DecodedCall::Action(Action::Eval { script: "document.title".into() })
+            DecodedCall::Action(Action::Eval {
+                script: "document.title".into()
+            })
         );
         assert_eq!(
             decode_tool_call("browser_snapshot", &json!({})).unwrap(),
@@ -916,23 +939,30 @@ mod tests {
             DecodedCall::Action(Action::TabNew { url: None })
         );
         assert_eq!(
-            decode_tool_call("browser_tabs", &json!({"action": "new", "url": "https://x/"}))
-                .unwrap(),
-            DecodedCall::Action(Action::TabNew { url: Some("https://x/".into()) })
+            decode_tool_call(
+                "browser_tabs",
+                &json!({"action": "new", "url": "https://x/"})
+            )
+            .unwrap(),
+            DecodedCall::Action(Action::TabNew {
+                url: Some("https://x/".into())
+            })
         );
         assert_eq!(
-            decode_tool_call("browser_tabs", &json!({"action": "switch", "tab_id": "t2"}))
-                .unwrap(),
-            DecodedCall::Action(Action::TabSwitch { tab_id: "t2".into() })
+            decode_tool_call("browser_tabs", &json!({"action": "switch", "tab_id": "t2"})).unwrap(),
+            DecodedCall::Action(Action::TabSwitch {
+                tab_id: "t2".into()
+            })
         );
         assert_eq!(
             decode_tool_call("browser_tabs", &json!({"action": "close"})).unwrap(),
             DecodedCall::Action(Action::TabClose { tab_id: None })
         );
         assert_eq!(
-            decode_tool_call("browser_tabs", &json!({"action": "close", "tab_id": "t2"}))
-                .unwrap(),
-            DecodedCall::Action(Action::TabClose { tab_id: Some("t2".into()) })
+            decode_tool_call("browser_tabs", &json!({"action": "close", "tab_id": "t2"})).unwrap(),
+            DecodedCall::Action(Action::TabClose {
+                tab_id: Some("t2".into())
+            })
         );
         let err = decode_tool_call("browser_tabs", &json!({"action": "switch"})).unwrap_err();
         assert!(err.contains("tab_id"), "{err}");
@@ -944,11 +974,8 @@ mod tests {
         assert!(err.contains("ref"), "{err}");
         let err = decode_tool_call("browser_click", &json!({"ref": ""})).unwrap_err();
         assert!(err.contains("ref"), "{err}");
-        let err = decode_tool_call(
-            "browser_navigate",
-            &json!({"url": "https://x/", "typo": 1}),
-        )
-        .unwrap_err();
+        let err = decode_tool_call("browser_navigate", &json!({"url": "https://x/", "typo": 1}))
+            .unwrap_err();
         assert!(err.contains("typo"), "{err}");
         let err = decode_tool_call("browser_press", &json!({"key": ""})).unwrap_err();
         assert!(err.to_lowercase().contains("press"), "{err}");
@@ -1045,13 +1072,33 @@ mod tests {
             decode_tool_call("browser_cookies", &json!({"action": "clear"})).unwrap(),
             DecodedCall::Cookies(CookieOp::Clear)
         );
-        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "n", "value": ""})).is_ok());
-        assert!(decode_tool_call("browser_cookies", &json!({"action": "get", "name": "x"})).is_err());
-        assert!(decode_tool_call("browser_cookies", &json!({"action": "clear", "name": "x"})).is_err());
-        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "value": "v"})).is_err());
-        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "n"})).is_err());
-        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "", "value": "v"})).is_err());
-        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "n", "value": "v", "same_site": "Bogus"})).is_err());
+        assert!(decode_tool_call(
+            "browser_cookies",
+            &json!({"action": "set", "name": "n", "value": ""})
+        )
+        .is_ok());
+        assert!(
+            decode_tool_call("browser_cookies", &json!({"action": "get", "name": "x"})).is_err()
+        );
+        assert!(
+            decode_tool_call("browser_cookies", &json!({"action": "clear", "name": "x"})).is_err()
+        );
+        assert!(
+            decode_tool_call("browser_cookies", &json!({"action": "set", "value": "v"})).is_err()
+        );
+        assert!(
+            decode_tool_call("browser_cookies", &json!({"action": "set", "name": "n"})).is_err()
+        );
+        assert!(decode_tool_call(
+            "browser_cookies",
+            &json!({"action": "set", "name": "", "value": "v"})
+        )
+        .is_err());
+        assert!(decode_tool_call(
+            "browser_cookies",
+            &json!({"action": "set", "name": "n", "value": "v", "same_site": "Bogus"})
+        )
+        .is_err());
         assert!(decode_tool_call("browser_cookies", &json!({"action": "bogus"})).is_err());
     }
 
@@ -1088,17 +1135,32 @@ mod tests {
             })
         );
         assert_eq!(
-            decode_tool_call("browser_storage", &json!({"action": "clear", "kind": "session"}))
-                .unwrap(),
+            decode_tool_call(
+                "browser_storage",
+                &json!({"action": "clear", "kind": "session"})
+            )
+            .unwrap(),
             DecodedCall::Storage(StorageOp::Clear {
                 kind: "session".into()
             })
         );
-        assert!(decode_tool_call("browser_storage", &json!({"action": "set", "key": "k"})).is_err());
-        assert!(decode_tool_call("browser_storage", &json!({"action": "set", "value": "v"})).is_err());
-        assert!(decode_tool_call("browser_storage", &json!({"action": "set", "key": "", "value": "v"})).is_err());
+        assert!(
+            decode_tool_call("browser_storage", &json!({"action": "set", "key": "k"})).is_err()
+        );
+        assert!(
+            decode_tool_call("browser_storage", &json!({"action": "set", "value": "v"})).is_err()
+        );
+        assert!(decode_tool_call(
+            "browser_storage",
+            &json!({"action": "set", "key": "", "value": "v"})
+        )
+        .is_err());
         assert!(decode_tool_call("browser_storage", &json!({"action": "nope"})).is_err());
-        assert!(decode_tool_call("browser_storage", &json!({"action": "get", "kind": "bogus"})).is_err());
+        assert!(decode_tool_call(
+            "browser_storage",
+            &json!({"action": "get", "kind": "bogus"})
+        )
+        .is_err());
         assert!(decode_tool_call("browser_storage", &json!({"action": "get", "typo": 1})).is_err());
     }
 
@@ -1160,10 +1222,11 @@ mod tests {
             decode_tool_call("browser_storage_state", &json!({"action": "list"})).unwrap(),
             DecodedCall::StorageState(StateOp::List)
         );
-        assert!(
-            decode_tool_call("browser_storage_state", &json!({"action": "list", "name": "a"}))
-                .is_err()
-        );
+        assert!(decode_tool_call(
+            "browser_storage_state",
+            &json!({"action": "list", "name": "a"})
+        )
+        .is_err());
         assert!(decode_tool_call("browser_storage_state", &json!({"action": "save"})).is_err());
         assert!(decode_tool_call(
             "browser_storage_state",
@@ -1177,10 +1240,7 @@ mod tests {
             state_file_path(dir, "e2e-auth").unwrap(),
             dir.join("e2e-auth.json")
         );
-        assert_eq!(
-            state_file_path(dir, "x.json").unwrap(),
-            dir.join("x.json")
-        );
+        assert_eq!(state_file_path(dir, "x.json").unwrap(), dir.join("x.json"));
         assert!(state_file_path(dir, "../x").is_err());
     }
 
