@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Weekly Report</title>
+  <style>body { font: 16px system-ui, sans-serif; margin: 24px; }</style>
+</head>
+<body>
+  <h1>Weekly report</h1>
+  <p id="status">Fetching report...</p>
+  <div id="report" hidden>
+    <p>Revenue: <strong>$42,750</strong></p>
+    <p>Top region: <strong>North</strong></p>
+  </div>
+  <button id="refresh" onclick="this.disabled=true; document.getElementById('report').hidden=true; document.getElementById('status').textContent='Fetching report...'; setTimeout(function(){ document.getElementById('status').textContent='Report ready'; document.getElementById('report').hidden=false; document.getElementById('refresh').disabled=false; }, 1200)">Refresh</button>
+  <script>
+    setTimeout(function () {
+      document.getElementById('status').textContent = 'Report ready';
+      document.getElementById('report').hidden = false;
+    }, 1200);
+  </script>
+</body>
+</html>

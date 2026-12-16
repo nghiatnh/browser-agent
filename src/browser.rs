@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use serde_json::Value;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::agent::{Driver, Outcome};
@@ -65,7 +66,23 @@ impl BrowserDriver {
         action: &str,
         params: Value,
     ) -> Result<crate::daemon::DaemonReply> {
-        match self.daemon.call(action, params.clone()).await {
+        self.call_with_timeout(action, params, None).await
+    }
+
+    async fn call_with_timeout(
+        &mut self,
+        action: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<crate::daemon::DaemonReply> {
+        let result = match timeout {
+            Some(limit) => self
+                .daemon
+                .call_with_timeout(action, params.clone(), limit)
+                .await,
+            None => self.daemon.call(action, params.clone()).await,
+        };
+        match result {
             Ok(reply) => Ok(reply),
             Err(err) => {
                 warn!(action, error = %format!("{err:#}"), "daemon request failed, reconnecting");
@@ -74,7 +91,10 @@ impl BrowserDriver {
                     .await
                     .with_context(|| format!("reconnecting before `{action}`"))?;
                 if READ_ONLY.contains(&action) {
-                    self.daemon.call(action, params).await
+                    match timeout {
+                        Some(limit) => self.daemon.call_with_timeout(action, params, limit).await,
+                        None => self.daemon.call(action, params).await,
+                    }
                 } else {
                     Err(err.context(format!(
                         "`{action}` was sent but its result is unknown after a reconnect"
@@ -212,6 +232,194 @@ impl BrowserDriver {
     pub fn screenshot_dir(&self) -> &std::path::Path {
         &self.screenshot_dir
     }
+
+    /// A condition wait that the browser resolves by itself, so the model does
+    /// not have to poll with `wait ms`.
+    async fn wait_for(
+        &mut self,
+        selector: Option<&str>,
+        state: Option<&str>,
+        text: Option<&str>,
+        text_gone: Option<&str>,
+        url: Option<&str>,
+        script: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Outcome> {
+        let timeout = timeout_ms.unwrap_or(15_000).clamp(1, 60_000);
+        let condition = if let Some(selector) = selector {
+            (selector.trim().to_string(), "selector")
+        } else if let Some(text) = text {
+            (format!("text={}", short_label(text)), "text")
+        } else if let Some(text) = text_gone {
+            (format!("text_gone={}", short_label(text)), "text_gone")
+        } else if let Some(url) = url {
+            (format!("url={}", short_label(url)), "url")
+        } else if let Some(script) = script {
+            (format!("script={}", short_label(script)), "script")
+        } else {
+            bail!("wait_for needs a condition");
+        };
+        let (label, kind) = condition;
+        let client_timeout = Duration::from_millis(timeout + 5_000);
+        let reply = match kind {
+            "selector" => {
+                let mut params = json!({ "selector": selector.unwrap().trim(), "timeout": timeout });
+                if let Some(state) = state {
+                    params["state"] = json!(state);
+                } else {
+                    params["state"] = json!("visible");
+                }
+                self.call_with_timeout("wait", params, Some(client_timeout))
+                    .await
+                    .context("wait_for selector")?
+            }
+            "text" => {
+                let params = json!({ "text": text.unwrap().trim(), "timeout": timeout });
+                self.call_with_timeout("wait", params, Some(client_timeout))
+                    .await
+                    .context("wait_for text")?
+            }
+            "url" => {
+                let params = json!({ "url": url.unwrap().trim(), "timeout": timeout });
+                self.call_with_timeout("wait", params, Some(client_timeout))
+                    .await
+                    .context("wait_for url")?
+            }
+            "text_gone" | "script" => {
+                let script = if kind == "text_gone" {
+                    text_gone_wait_script(text_gone.unwrap().trim(), timeout)
+                } else {
+                    expression_wait_script(script.unwrap().trim(), timeout)
+                };
+                let params = json!({ "script": script });
+                self.call_with_timeout("evaluate", params, Some(client_timeout))
+                    .await
+                    .context("wait_for script")?
+            }
+            _ => unreachable!(),
+        };
+
+        if kind == "text_gone" || kind == "script" {
+            if !reply.success {
+                let error = reply.error_text();
+                return Ok(Outcome {
+                    detail: format!("wait_for({label}) failed: {error}"),
+                    failed: true,
+                    skip_look: true,
+                    ..Outcome::default()
+                });
+            }
+            let result = reply.data().get("result").cloned().unwrap_or(Value::Null);
+            let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let waited = result
+                .get("ms")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            if ok {
+                return Ok(Outcome {
+                    detail: format!("wait_for({label}) ok after {waited}ms"),
+                    ..Outcome::default()
+                });
+            }
+            if let Some(error) = result.get("error").and_then(Value::as_str) {
+                return Ok(Outcome {
+                    detail: format!("wait_for({label}) failed: {error}"),
+                    failed: true,
+                    skip_look: true,
+                    ..Outcome::default()
+                });
+            }
+            return Ok(Outcome {
+                detail: format!(
+                    "wait_for({label}) timed out after {timeout}ms; the condition did not become true"
+                ),
+                failed: true,
+                skip_look: true,
+                ..Outcome::default()
+            });
+        }
+
+        if reply.success {
+            let waited = reply.data().get("waited").and_then(Value::as_u64);
+            let detail = match waited {
+                Some(ms) => format!("wait_for({label}) ok after {ms}ms"),
+                None => format!("wait_for({label}) ok"),
+            };
+            Ok(Outcome {
+                detail,
+                ..Outcome::default()
+            })
+        } else {
+            let error = reply.error_text();
+            let detail = if error.to_lowercase().contains("timed out") {
+                format!(
+                    "wait_for({label}) timed out after {timeout}ms; the condition did not become true"
+                )
+            } else {
+                format!("wait_for({label}) failed: {error}")
+            };
+            Ok(Outcome {
+                detail,
+                failed: true,
+                skip_look: true,
+                ..Outcome::default()
+            })
+        }
+    }
+}
+
+fn short_label(text: &str) -> String {
+    let snapshot: String = text.chars().take(60).collect();
+    if text.chars().count() > 60 {
+        format!("{snapshot}…")
+    } else {
+        snapshot
+    }
+}
+
+fn js_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// JS that resolves after the given text disappears (or at timeout).
+fn text_gone_wait_script(needle: &str, timeout_ms: u64) -> String {
+    format!(
+        r#"(async () => {{
+  const needle = {needle};
+  const started = Date.now();
+  const timeout = {timeout_ms};
+  while (Date.now() - started < timeout) {{
+    const body = document.body;
+    if (!body || !(body.innerText || '').includes(needle)) {{
+      return {{ ok: true, ms: Date.now() - started }};
+    }}
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }}
+  return {{ ok: false, ms: Date.now() - started }};
+}})()"#,
+        needle = js_string(needle),
+    )
+}
+
+/// JS that polls a JS expression until it is truthy or the timeout expires.
+fn expression_wait_script(expression: &str, timeout_ms: u64) -> String {
+    format!(
+        r#"(async () => {{
+  const started = Date.now();
+  const timeout = {timeout_ms};
+  while (Date.now() - started < timeout) {{
+    let value;
+    try {{ value = await ({expression}); }} catch (error) {{
+      return {{ ok: false, error: String(error), ms: Date.now() - started }};
+    }}
+    if (value) return {{ ok: true, ms: Date.now() - started }};
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }}
+  return {{ ok: false, ms: Date.now() - started }};
+}})()"#,
+        expression = expression,
+        timeout_ms = timeout_ms,
+    )
 }
 
 #[async_trait::async_trait]
@@ -220,7 +428,10 @@ impl Driver for BrowserDriver {
         self.step += 1;
         self.look_step = None;
         match self.snapshot(force_full).await {
-            Ok(observation) => {
+            Ok(mut observation) => {
+                if !force_full {
+                    observation.refine_full_with_previous(&self.tree);
+                }
                 self.tree = observation.tree.clone();
                 self.last_url = Some(observation.url.clone());
                 Ok(observation)
@@ -243,6 +454,28 @@ impl Driver for BrowserDriver {
     }
 
     async fn act(&mut self, action: &Action) -> Result<Outcome> {
+        if let Action::WaitFor {
+            selector,
+            state,
+            text,
+            text_gone,
+            url,
+            script,
+            timeout_ms,
+        } = action
+        {
+            return self
+                .wait_for(
+                    selector.as_deref(),
+                    state.as_deref(),
+                    text.as_deref(),
+                    text_gone.as_deref(),
+                    url.as_deref(),
+                    script.as_deref(),
+                    *timeout_ms,
+                )
+                .await;
+        }
         let Some((name, params)) = request_for(action, &self.tabs)? else {
             return Ok(Outcome {
                 detail: format!("{name_hint} is handled by the loop, not the browser", name_hint = action_hint(action)),
@@ -492,7 +725,10 @@ pub(crate) fn request_for(
             };
             ("tab_close", json!({ "tabId": id }))
         }
-        Action::Snapshot { .. } | Action::Look { .. } | Action::Finish { .. } => return Ok(None),
+        Action::Snapshot { .. }
+        | Action::WaitFor { .. }
+        | Action::Look { .. }
+        | Action::Finish { .. } => return Ok(None),
     };
     Ok(Some(request))
 }
@@ -522,6 +758,7 @@ fn success_outcome(action_name: &str, action: &Action, data: &Value) -> Outcome 
         url_changed,
         tab_changed,
         failed: false,
+        skip_look: false,
     }
 }
 

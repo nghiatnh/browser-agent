@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Async Catalog</title>
+  <style>body { font: 16px system-ui, sans-serif; margin: 24px; } button { font-size: 16px; padding: 8px 12px; }</style>
+</head>
+<body>
+  <h1>Async catalog</h1>
+  <button id="load">Load products</button>
+  <div id="status"></div>
+  <ul id="products"></ul>
+  <script>
+    document.getElementById('load').addEventListener('click', function () {
+      var status = document.getElementById('status');
+      var list = document.getElementById('products');
+      status.textContent = 'Loading catalog...';
+      list.innerHTML = '';
+      document.getElementById('load').disabled = true;
+      setTimeout(function () {
+        status.textContent = 'Catalog loaded';
+        ['Northwind Atlas', 'Blue Harbor Lamp', 'Copper Kettle'].forEach(function (name) {
+          var li = document.createElement('li');
+          li.textContent = name;
+          list.appendChild(li);
+        });
+        document.getElementById('load').disabled = false;
+      }, 1500);
+    });
+  </script>
+</body>
+</html>

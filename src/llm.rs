@@ -51,6 +51,22 @@ pub enum Action {
     Wait {
         ms: u64,
     },
+    WaitFor {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        text_gone: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default, alias = "fn")]
+        script: Option<String>,
+        #[serde(default, alias = "timeout")]
+        timeout_ms: Option<u64>,
+    },
     Read {
         #[serde(default)]
         selector: Option<String>,
@@ -76,6 +92,32 @@ pub enum Action {
     Finish {
         final_answer: String,
     },
+}
+
+impl Action {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::Navigate { .. } => "navigate",
+            Action::Snapshot { .. } => "snapshot",
+            Action::Click { .. } => "click",
+            Action::Fill { .. } => "fill",
+            Action::TypeText { .. } => "type",
+            Action::Press { .. } => "press",
+            Action::Select { .. } => "select",
+            Action::Scroll { .. } => "scroll",
+            Action::Back => "back",
+            Action::Wait { .. } => "wait",
+            Action::WaitFor { .. } => "wait_for",
+            Action::Read { .. } => "read",
+            Action::Eval { .. } => "eval",
+            Action::TabNew { .. } => "tab_new",
+            Action::TabList => "tab_list",
+            Action::TabSwitch { .. } => "tab_switch",
+            Action::TabClose { .. } => "tab_close",
+            Action::Look { .. } => "look",
+            Action::Finish { .. } => "finish",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,6 +163,7 @@ impl LlmClient {
             "model": self.endpoint.model,
             "messages": messages,
             "max_tokens": max_tokens,
+            "temperature": 0,
             "stream": false,
         });
         let started = Instant::now();
@@ -291,9 +334,53 @@ pub fn validate_actions(
                     ));
                 }
             }
-            Action::Wait { ms } if *ms > 60_000 => problems.push(format!(
-                "wait ms must be <= 60000, got {ms}; long waits waste the run"
-            )),
+            Action::Wait { .. } => problems.push(
+                "wait ms is not allowed: use wait_for with a condition \
+                 (text, text_gone, selector, url or script) instead of guessing milliseconds"
+                    .to_string(),
+            ),
+            Action::WaitFor {
+                selector,
+                state,
+                text,
+                text_gone,
+                url,
+                script,
+                timeout_ms,
+            } => {
+                let conditions = [
+                    selector.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                    text.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                    text_gone.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                    url.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                    script.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                ];
+                if conditions.iter().filter(|set| **set).count() != 1 {
+                    problems.push(
+                        "wait_for needs exactly one condition: selector, text, text_gone, url or script"
+                            .to_string(),
+                    );
+                }
+                if state.is_some() && conditions[0] == false {
+                    problems.push(
+                        "wait_for state only applies together with selector".to_string(),
+                    );
+                }
+                if let Some(state) = state {
+                    if !matches!(state.as_str(), "visible" | "hidden" | "attached" | "detached") {
+                        problems.push(format!(
+                            "wait_for state `{state}` must be visible, hidden, attached or detached"
+                        ));
+                    }
+                }
+                if let Some(timeout) = timeout_ms {
+                    if *timeout == 0 || *timeout > 60_000 {
+                        problems.push(format!(
+                            "wait_for timeout_ms must be between 1 and 60000, got {timeout}"
+                        ));
+                    }
+                }
+            }
             Action::Press { key } if key.trim().is_empty() => {
                 problems.push("press needs a key name, e.g. `Enter`".to_string());
             }
@@ -530,6 +617,46 @@ mod tests {
                 .unwrap();
         let problems = validate_actions(&actions, &refs(&[]), &refs(&[]));
         assert!(problems[0].contains("ms"), "{problems:?}");
+    }
+
+    #[test]
+    fn accepts_valid_wait_for_conditions() {
+        for one in [
+            "{\"action\":\"wait_for\",\"text\":\"Loaded\"}",
+            "{\"action\":\"wait_for\",\"text_gone\":\"Loading\",\"timeout_ms\":20000}",
+            "{\"action\":\"wait_for\",\"selector\":\"#results .row\",\"state\":\"hidden\"}",
+            "{\"action\":\"wait_for\",\"url\":\"*tab=analysis*\"}",
+            "{\"action\":\"wait_for\",\"script\":\"document.querySelectorAll('.dot').length > 0\"}",
+        ] {
+            let actions = parse_action_list(&format!("{{\"actions\":[{one}]}}")).unwrap();
+            assert!(
+                validate_actions(&actions, &refs(&[]), &refs(&[])).is_empty(),
+                "{one}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_wait_for_without_exactly_one_condition() {
+        for one in [
+            "{\"action\":\"wait_for\"}",
+            "{\"action\":\"wait_for\",\"text\":\"a\",\"url\":\"*b*\"}",
+            "{\"action\":\"wait_for\",\"selector\":\"#a\",\"state\":\"nope\"}",
+            "{\"action\":\"wait_for\",\"text\":\"a\",\"state\":\"hidden\"}",
+            "{\"action\":\"wait_for\",\"text\":\"a\",\"timeout_ms\":90000}",
+        ] {
+            let actions = parse_action_list(&format!("{{\"actions\":[{one}]}}")).unwrap();
+            let problems = validate_actions(&actions, &refs(&[]), &refs(&[]));
+            assert!(!problems.is_empty(), "{one} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_fixed_ms_wait_with_a_wait_for_hint() {
+        let actions =
+            parse_action_list("{\"actions\":[{\"action\":\"wait\",\"ms\":500}]}").unwrap();
+        let problems = validate_actions(&actions, &refs(&[]), &refs(&[]));
+        assert!(problems[0].contains("wait_for"), "{problems:?}");
     }
 
     #[tokio::test]

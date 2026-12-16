@@ -14,6 +14,12 @@ const MAX_TOKENS: u32 = 1200;
 /// History safety valve: past this, the oldest steps are dropped. The system
 /// prompt and the task always stay.
 const HISTORY_CHARS: usize = 180_000;
+/// Soft cap: past this many characters the history is reset to the pinned
+/// messages plus a fresh full page dump and the latest action results. This
+/// keeps long runs from paying for the same page tree over and over.
+const HISTORY_SOFT_CHARS: usize = 30_000;
+/// Action results kept across a history reset.
+const CARRY_NOTES_CHARS: usize = 3_000;
 /// Messages that are never trimmed: the system prompt and the task.
 const PINNED_MESSAGES: usize = 2;
 
@@ -29,6 +35,9 @@ pub struct Outcome {
     /// full.
     pub tab_changed: bool,
     pub failed: bool,
+    /// The failure already explains itself in text (e.g. a wait timeout); a
+    /// screenshot would only cost time and vision tokens.
+    pub skip_look: bool,
 }
 
 impl Outcome {
@@ -49,6 +58,7 @@ impl Outcome {
                 url_changed,
                 tab_changed,
                 failed: false,
+                skip_look: false,
             };
         }
         let error = reply.error_text();
@@ -64,6 +74,7 @@ impl Outcome {
                 || lower.contains("no longer loaded")
                 || lower.contains("stale"),
             failed: true,
+            skip_look: false,
         }
     }
 }
@@ -98,18 +109,37 @@ pub async fn run_agent(
     let mut force_full = true;
     let mut last_tree_step: Option<usize> = None;
     let mut results: Vec<String> = Vec::new();
+    let mut carry_notes = String::new();
 
     for step in 1..=cfg.max_steps {
+        // If the conversation has grown past the soft cap, reset it and pay
+        // for one full page dump instead of carrying every old tree forever.
+        let compact = step > 1 && messages_chars(&messages) > HISTORY_SOFT_CHARS;
+        if compact {
+            let fresh = collect_action_results(&messages);
+            append_carry_notes(&mut carry_notes, &fresh);
+            let dropped = messages_chars(&messages);
+            messages.truncate(PINNED_MESSAGES);
+            info!(
+                step,
+                dropped_chars = dropped,
+                carry_chars = carry_notes.len(),
+                "compacting history; taking a full snapshot"
+            );
+        }
         let observation = driver
-            .observe(force_full)
+            .observe(force_full || compact)
             .await
             .with_context(|| format!("step {step}: observing the page"))?;
         force_full = false;
+        let tree_chars: usize = observation.tree.iter().map(|line| line.chars().count() + 1).sum();
         info!(
             step,
             url = %observation.url,
             tabs = observation.tabs.len(),
             lines = observation.tree.len(),
+            tree_chars,
+            delta = observation.delta.kind(),
             note = ?observation.note,
             "observation"
         );
@@ -117,26 +147,45 @@ pub async fn run_agent(
             warn!(step, note, "snapshot response was incomplete");
         }
 
-        let prompt = crate::prompt::build_user_prompt(
+        let mut prompt = crate::prompt::build_user_prompt(
             step,
             &observation,
             last_tree_step,
             &results,
         );
+        if compact && !carry_notes.is_empty() {
+            prompt = format!(
+                "EARLIER ACTION RESULTS (kept from before a context reset):\n{}\n\n{prompt}",
+                carry_notes
+            );
+        }
         results.clear();
-        debug!(step, chars = prompt.len(), "step prompt");
+        info!(step, chars = prompt.len(), "step prompt");
         push_message(&mut messages, json!({"role": "user", "content": prompt}));
 
         let actions = request_actions(&brain, &mut messages, &observation, step).await?;
+        info!(
+            step,
+            actions = %actions.iter().map(|action| action.name()).collect::<Vec<_>>().join(","),
+            "actions planned"
+        );
         last_tree_step = Some(step);
+        let mut changed = false;
 
         for action in &actions {
+            // Once the page or tab changed, old refs are suspect; a wait_for
+            // does not use refs, so it may still finish the batch and save a
+            // whole model round.
+            if changed && !matches!(action, Action::WaitFor { .. }) {
+                debug!(step, "batch stopped early");
+                break;
+            }
             match action {
                 Action::Finish { final_answer } => return Ok(final_answer.trim().to_string()),
                 Action::Snapshot { .. } => {
                     // Nothing after this in the batch can use refs the model
                     // has not seen yet.
-                    debug!(step, "model asked for a full snapshot");
+                    info!(step, "model asked for a full snapshot");
                     force_full = true;
                     break;
                 }
@@ -158,12 +207,16 @@ pub async fn run_agent(
                     info!(step, detail = %outcome.detail, "action");
                     results.push(outcome.detail.clone());
                     if outcome.url_changed || outcome.tab_changed {
-                        force_full = true;
+                        // The daemon's delta snapshot resets to a full tree on
+                        // a new document, so a URL change alone is not a reason
+                        // to pay for a forced full snapshot; SPA route changes
+                        // keep their refs and their delta.
+                        changed = true;
                     }
                     if outcome.failed {
-                        // One free look at what the page shows now; it counts
-                        // against the per-run budget.
-                        if driver.look_ready() {
+                        if !outcome.skip_look && driver.look_ready() && needs_visual_check(&outcome.detail) {
+                            // Only ask the eyes when the text gives no clue; most
+                            // failures (covered, stale ref, timeout) are clear.
                             match driver
                                 .look("An action just failed. Describe what the page shows now, especially any error, dialog or overlay.")
                                 .await
@@ -177,10 +230,6 @@ pub async fn run_agent(
                         debug!(step, "batch stopped early");
                         break;
                     }
-                    if outcome.url_changed || outcome.tab_changed {
-                        debug!(step, "batch stopped early");
-                        break;
-                    }
                 }
             }
         }
@@ -190,6 +239,86 @@ pub async fn run_agent(
         "hit the step limit (--max-steps {}) without a finish action",
         cfg.max_steps
     )
+}
+
+/// Failures whose text already says what happened do not need a screenshot.
+/// Only an unexplained failure is worth a vision call.
+fn needs_visual_check(detail: &str) -> bool {
+    let lower = detail.to_lowercase();
+    ![
+        "covered by",
+        "not in the current snapshot",
+        "outside",
+        "not visible",
+        "stale",
+        "no longer loaded",
+        "timed out",
+        "timeout",
+        "wait_for",
+        "unknown ref",
+        "cannot find",
+        "no element",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn messages_chars(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message.get("content") {
+            Some(Value::String(text)) => text.chars().count(),
+            Some(other) => other.to_string().chars().count(),
+            None => 0,
+        })
+        .sum()
+}
+
+/// Pull the "WHAT YOUR LAST ACTIONS DID" blocks out of old step prompts so a
+/// context reset keeps what earlier reads/evaluates found.
+fn collect_action_results(messages: &[Value]) -> String {
+    const MARKER: &str = "WHAT YOUR LAST ACTIONS DID:\n";
+    let mut out = String::new();
+    for message in messages.iter().skip(PINNED_MESSAGES) {
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(start) = content.find(MARKER) else {
+            continue;
+        };
+        let rest = &content[start + MARKER.len()..];
+        let block = rest.split("\n\nSTEP ").next().unwrap_or(rest);
+        for line in block.lines() {
+            if !line.trim().is_empty() {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn append_carry_notes(carry: &mut String, fresh: &str) {
+    if fresh.trim().is_empty() {
+        return;
+    }
+    if !carry.is_empty() {
+        carry.push('\n');
+    }
+    carry.push_str(fresh.trim());
+    let count = carry.chars().count();
+    if count > CARRY_NOTES_CHARS {
+        let skip = count - CARRY_NOTES_CHARS;
+        let byte = carry
+            .char_indices()
+            .nth(skip)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        *carry = carry[byte..].to_string();
+    }
 }
 
 fn push_message(messages: &mut Vec<Value>, message: Value) {
@@ -364,6 +493,7 @@ mod tests {
             Action::Scroll { .. } => "scroll",
             Action::Back => "back",
             Action::Wait { .. } => "wait",
+            Action::WaitFor { .. } => "wait_for",
             Action::Read { .. } => "read",
             Action::Eval { .. } => "eval",
             Action::TabNew { .. } => "tab_new",
@@ -419,6 +549,7 @@ mod tests {
                 url_changed: name == "navigate",
                 tab_changed: false,
                 failed: false,
+                skip_look: false,
             })
         }
 
@@ -514,13 +645,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_action_takes_one_look_at_the_page() {
+    async fn an_unexplained_failure_takes_one_look_at_the_page() {
         let server = ChatServer::start(vec![
             reply(&format!("{},{}", click("@e1"), click("@e2"))),
             finish("done"),
         ])
         .await;
-        let driver = FakeDriver::new().fail_on("click", "element is covered");
+        let driver = FakeDriver::new().fail_on("click", "the page did something odd");
         run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
@@ -531,6 +662,20 @@ mod tests {
         );
         let second = server.request(1).unwrap().to_string();
         assert!(second.contains("a blue button"), "the look must reach the model: {second}");
+    }
+
+    #[tokio::test]
+    async fn a_clear_failure_does_not_pay_for_a_look() {
+        let server = ChatServer::start(vec![
+            reply(&click("@e1")),
+            finish("done"),
+        ])
+        .await;
+        let driver = FakeDriver::new().fail_on("click", "element is covered by an overlay");
+        run_agent(cfg(2), &mut driver.clone(), brain(&server))
+            .await
+            .unwrap();
+        assert!(driver.looks().is_empty(), "the text already explains the failure");
     }
 
     #[tokio::test]
@@ -547,13 +692,13 @@ mod tests {
         assert_eq!(driver.calls(), vec!["click:@e1"]);
         assert_eq!(
             driver.observes(),
-            vec![true, true],
-            "a lost tab invalidates the cached tree"
+            vec![true, false],
+            "the daemon's delta snapshot resets to a full tree on a new tab"
         );
     }
 
     #[tokio::test]
-    async fn a_navigation_forces_the_next_snapshot_to_be_full() {
+    async fn a_navigation_does_not_force_a_full_snapshot_by_itself() {
         let server = ChatServer::start(vec![
             reply("{\"action\":\"navigate\",\"url\":\"https://other.test/\"}"),
             finish("done"),
@@ -563,7 +708,11 @@ mod tests {
         run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
-        assert_eq!(driver.observes(), vec![true, true]);
+        assert_eq!(
+            driver.observes(),
+            vec![true, false],
+            "the daemon answers full when the document changed and delta on SPA routes"
+        );
     }
 
     #[tokio::test]
