@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Order Flow Fixture</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; max-width: 720px; }
+    section { border: 1px solid #ccc; padding: 12px; margin: 12px 0; }
+    label { display: block; margin: 8px 0; }
+    input, select, button { font-size: 15px; padding: 6px; margin: 4px 0; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Order flow</h1>
+  <div id="status"></div>
+
+  <section id="step-contact">
+    <h2>Contact</h2>
+    <label>First name <input id="first" /></label>
+    <label>Last name <input id="last" /></label>
+    <label>Email <input id="email" /></label>
+    <button id="contact-next" onclick="showStep('step-shipping')">Next to shipping</button>
+  </section>
+
+  <section id="step-shipping" class="hidden">
+    <h2>Shipping</h2>
+    <label>Country
+      <select id="country">
+        <option value="vn">Vietnam</option>
+        <option value="jp">Japan</option>
+        <option value="de">Germany</option>
+      </select>
+    </label>
+    <button id="ship-express" aria-pressed="false" onclick="this.setAttribute('aria-pressed','true'); document.getElementById('ship-note').textContent='Shipping: Express'; document.getElementById('ship-standard').setAttribute('aria-pressed','false');">Express shipping</button>
+    <button id="ship-standard" aria-pressed="true" onclick="this.setAttribute('aria-pressed','true'); document.getElementById('ship-note').textContent='Shipping: Standard'; document.getElementById('ship-express').setAttribute('aria-pressed','false');">Standard shipping</button>
+    <p id="ship-note">Shipping: Standard</p>
+    <button id="ship-next" onclick="showStep('step-items')">Next to items</button>
+  </section>
+
+  <section id="step-items" class="hidden">
+    <h2>Items</h2>
+    <button id="add-lamp" onclick="addItem('Lamp', 40)">Add Lamp</button>
+    <button id="add-desk" onclick="addItem('Desk', 90)">Add Desk</button>
+    <p id="cart">Cart: empty</p>
+    <p id="subtotal">Subtotal: $0.00</p>
+    <button id="items-next" onclick="showStep('step-promo')">Next to promo</button>
+  </section>
+
+  <section id="step-promo" class="hidden">
+    <h2>Promo</h2>
+    <label>Promo code <input id="promo" /></label>
+    <button id="apply-promo" onclick="applyPromo()">Apply promo</button>
+    <p id="promo-note">No promo applied</p>
+    <p id="total-preview">Total: $0.00</p>
+    <button id="promo-next" onclick="showStep('step-review')">Next to review</button>
+  </section>
+
+  <section id="step-review" class="hidden">
+    <h2>Review</h2>
+    <p id="review">Please review your order.</p>
+    <button id="confirm" onclick="confirmOrder()">Confirm order</button>
+  </section>
+
+  <section id="step-done" class="hidden">
+    <h2>Done</h2>
+    <p id="order-result"></p>
+  </section>
+
+  <script>
+    var items = [];
+    var shipping = 0;
+    var discountRate = 0;
+
+    function showStep(id) {
+      ['step-contact','step-shipping','step-items','step-promo','step-review','step-done'].forEach(function (s) {
+        document.getElementById(s).classList.toggle('hidden', s !== id);
+      });
+      if (id === 'step-review') renderReview();
+    }
+
+    function addItem(name, price) {
+      if (!items.some(function (i) { return i.name === name; })) {
+        items.push({ name: name, price: price });
+      }
+      var names = items.map(function (i) { return i.name; }).join(', ');
+      var subtotal = items.reduce(function (sum, i) { return sum + i.price; }, 0);
+      document.getElementById('cart').textContent = 'Cart: ' + (names || 'empty');
+      document.getElementById('subtotal').textContent = 'Subtotal: $' + subtotal.toFixed(2);
+      updateTotals();
+    }
+
+    function applyPromo() {
+      var code = document.getElementById('promo').value.trim().toUpperCase();
+      if (code === 'SAVE10') {
+        discountRate = 0.10;
+        document.getElementById('promo-note').textContent = 'Promo SAVE10 applied: 10% off';
+      } else {
+        discountRate = 0;
+        document.getElementById('promo-note').textContent = 'Invalid promo code';
+      }
+      updateTotals();
+    }
+
+    function totals() {
+      var subtotal = items.reduce(function (sum, i) { return sum + i.price; }, 0);
+      var shippingCost = shipping;
+      var discount = subtotal * discountRate;
+      var total = subtotal + shippingCost - discount;
+      return { subtotal: subtotal, shipping: shippingCost, discount: discount, total: total };
+    }
+
+    function updateTotals() {
+      var t = totals();
+      document.getElementById('total-preview').textContent = 'Total: $' + t.total.toFixed(2);
+    }
+
+    document.getElementById('ship-express').addEventListener('click', function () { shipping = 30; updateTotals(); });
+    document.getElementById('ship-standard').addEventListener('click', function () { shipping = 0; updateTotals(); });
+
+    function renderReview() {
+      var t = totals();
+      var first = document.getElementById('first').value;
+      var last = document.getElementById('last').value;
+      var email = document.getElementById('email').value;
+      var country = document.getElementById('country').value;
+      var names = items.map(function (i) { return i.name; }).join(', ') || 'none';
+      document.getElementById('review').textContent =
+        'Name: ' + first + ' ' + last + ' | Email: ' + email + ' | Country: ' + country +
+        ' | Items: ' + names + ' | Total: $' + t.total.toFixed(2);
+    }
+
+    function confirmOrder() {
+      document.getElementById('status').textContent = 'Processing order...';
+      document.getElementById('confirm').disabled = true;
+      setTimeout(function () {
+        var t = totals();
+        document.getElementById('status').textContent = '';
+        showStep('step-done');
+        document.getElementById('order-result').textContent =
+          'Order LONG-4271 confirmed. Total: $' + t.total.toFixed(2);
+      }, 1200);
+    }
+  </script>
+</body>
+</html>

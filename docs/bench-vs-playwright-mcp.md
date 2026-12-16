@@ -169,6 +169,8 @@ MCP tool.
 | async | Playwright MCP | 7 / 7 | 6 / 6 | **12.00** / 12.19 | 13.02 / 13.21 | 40,433 / 40,493 | 350 / 380 | **1.29 / 1.30** | PASS |
 | `reports.html`: đợi báo cáo, đọc Revenue + Top region | browser-agent MCP | **4 / 4** | **3 / 3** | **8.06 / 7.53** | **8.06 / 7.53** | **12,004 / 12,004** | **213 / 213** | 1.95 / 1.63 | PASS |
 | reports | Playwright MCP | 7 / 7 | 6 / 6 | 11.36 / 14.23 | 12.42 / 15.33 | 40,340 / 40,444 | 381 / 398 | **1.24 / 1.30** | PASS |
+| `order.html`: flow đặt hàng dài (contact → shipping → 2 items → promo SAVE10 → confirm, 1.2 s async) | browser-agent MCP | **19 / 18** | **18 / 17** | **35.89 / 34.63** | **35.89 / 34.64** | **81,035 / 75,931** | **1,122 / 1,123** | 5.80 / 6.72 | PASS |
+| order (long flow) | Playwright MCP | 24 / 26 | 23 / 26 | 43.46 / 49.09 | 44.60 / 50.08 | 184,770 / 208,172 | 1,341 / 1,609 | **6.01 / 6.47** | PASS |
 
 - Token: ours thấp hơn rõ rệt ở cả 3 fixture (23k vs 41k; 19–22k vs 40k; 12k vs
   40k). Chênh lệch chủ yếu đến từ tool schema thật: Playwright MCP quảng bá 25 tool
@@ -182,6 +184,13 @@ MCP tool.
   schema thật. Ví dụ Playwright dùng `browser_fill_form` (gộp 2 field trong 1 call)
   còn ours dùng `browser_fill` cho từng field, nên số tool call của Playwright có thể
   ít hơn dù steps ngang nhau.
+- Flow dài `order.html` (17–18 action) cho thấy khác biệt rõ hơn: ours 18–19 step /
+  34.6–35.9 s / 76–81k token, Playwright 24–26 step / 43.5–49.1 s / 185–208k token
+  (wall nhanh hơn ~20–30%, token thấp hơn ~56–61%). Tool time gần ngang (5.8–6.7 s
+  vs 6.0–6.5 s); chênh lệch wall đến từ số LLM round-trip: Playwright phải gọi thêm
+  snapshot/console/evaluate/wait_for để kiểm tra trạng thái sau các bước, còn ours
+  nhận observation ngay trong kết quả action (settle + diff) nên mỗi bước chỉ 1 call.
+  Cả hai đều PASS và trả đúng `LONG-4271`, `$147.00`.
 
 ### 6.2 Real site: talk2data.bioturing.com (cần login)
 
