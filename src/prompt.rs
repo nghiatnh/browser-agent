@@ -23,7 +23,7 @@ Actions:
 - {"action":"wait_for","selector":"#results .row"}   until CSS selector is visible (optional state: visible|hidden|attached|detached; CSS, not a ref)
 - {"action":"wait_for","url":"*tab=analysis*"}   until URL matches glob
 - {"action":"wait_for","script":"document.querySelectorAll('.dot').length > 0"}   until JS expression is truthy
-- {"action":"read"} / {"action":"read","selector":"main"}   text of page or CSS-selected element (CSS, not a ref)
+- {"action":"read"} / {"action":"read","selector":"main"}   page text, or one CSS-selected element (CSS, not a ref); omit selector unless sure of the CSS
 - {"action":"eval","script":"document.title"}   read-only JS when tree/read is not enough
 - {"action":"tab_new","url":"..."}, {"action":"tab_list"}, {"action":"tab_switch","tab_id":"t2"}, {"action":"tab_close","tab_id":"t2"}
 "##

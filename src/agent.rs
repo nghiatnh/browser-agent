@@ -16,8 +16,12 @@ const MAX_TOKENS: u32 = 1200;
 const HISTORY_CHARS: usize = 180_000;
 /// Soft cap: past this many characters the history is reset to the pinned
 /// messages plus a fresh full page dump and the latest action results. This
-/// keeps long runs from paying for the same page tree over and over.
-const HISTORY_SOFT_CHARS: usize = 20_000;
+/// keeps long runs from paying for the same page tree over and over. A fresh
+/// reset already holds a full tree dump, so do not compact again immediately.
+const HISTORY_SOFT_CHARS: usize = 24_000;
+/// Minimum steps between two history resets unless the history is twice the
+/// soft cap; otherwise a large full tree makes the reset trigger every step.
+const COMPACT_COOLDOWN_STEPS: usize = 3;
 /// Action results kept across a history reset.
 const CARRY_NOTES_CHARS: usize = 3_000;
 /// Messages that are never trimmed: the system prompt and the task.
@@ -112,12 +116,18 @@ pub async fn run_agent(
     let mut last_tree_step: Option<usize> = None;
     let mut results: Vec<String> = Vec::new();
     let mut carry_notes = String::new();
+    let mut last_compact_step = 0usize;
 
     for step in 1..=cfg.max_steps {
         // If the conversation has grown past the soft cap, reset it and pay
         // for one full page dump instead of carrying every old tree forever.
-        let compact = step > 1 && messages_chars(&messages) > HISTORY_SOFT_CHARS;
+        let message_chars = messages_chars(&messages);
+        let compact = step > 1
+            && message_chars > HISTORY_SOFT_CHARS
+            && (step >= last_compact_step + COMPACT_COOLDOWN_STEPS
+                || message_chars > HISTORY_SOFT_CHARS * 2);
         if compact {
+            last_compact_step = step;
             let fresh = collect_action_results(&messages);
             append_carry_notes(&mut carry_notes, &fresh);
             let dropped = messages_chars(&messages);
@@ -207,7 +217,8 @@ pub async fn run_agent(
                         .act(other)
                         .await
                         .with_context(|| format!("step {step}: running an action"))?;
-                    info!(step, detail = %outcome.detail, "action");
+                    let arg = action_arg(other);
+                    info!(step, action = other.name(), arg = %arg, detail = %outcome.detail, "action");
                     results.push(outcome.detail.clone());
                     if outcome.url_changed || outcome.tab_changed {
                         // The daemon's delta snapshot resets to a full tree on
@@ -231,6 +242,46 @@ pub async fn run_agent(
         "hit the step limit (--max-steps {}) without a finish action",
         cfg.max_steps
     )
+}
+
+fn action_arg(action: &Action) -> String {
+    match action {
+        Action::Click { element }
+        | Action::Fill { element, .. }
+        | Action::TypeText { element, .. }
+        | Action::Select { element, .. } => element.clone(),
+        Action::WaitFor {
+            selector,
+            text,
+            text_gone,
+            url,
+            script,
+            ..
+        } => selector
+            .as_deref()
+            .or(text.as_deref())
+            .or(text_gone.as_deref())
+            .or(url.as_deref())
+            .or(script.as_deref())
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect(),
+        Action::Read { selector } => selector.clone().unwrap_or_default(),
+        Action::Navigate { url } => url.clone(),
+        Action::TabSwitch { tab_id } => tab_id.clone(),
+        Action::TabNew { url } => url.clone().unwrap_or_default(),
+        Action::TabClose { tab_id } => tab_id.clone().unwrap_or_default(),
+        Action::Snapshot { .. }
+        | Action::Press { .. }
+        | Action::Scroll { .. }
+        | Action::Back
+        | Action::Wait { .. }
+        | Action::Eval { .. }
+        | Action::TabList
+        | Action::Look { .. }
+        | Action::Finish { .. } => String::new(),
+    }
 }
 
 fn messages_chars(messages: &[Value]) -> usize {
