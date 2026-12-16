@@ -7,7 +7,7 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::agent::{Driver, Outcome};
-use crate::config::Config;
+use crate::config::{BrowserConfig, Config};
 use crate::daemon::{DaemonClient, DaemonReply};
 use crate::eyes::Eyes;
 use crate::llm::Action;
@@ -39,15 +39,22 @@ pub struct BrowserDriver {
 }
 
 impl BrowserDriver {
-    /// Connect (starting the daemon when needed) and reset the session to one
-    /// blank tab, so a run never observes the leftovers of the previous run.
     /// Connect (starting the daemon when needed) using an explicit socket
     /// directory, then reset the session to one blank tab.
     pub async fn connect_in(dir: &std::path::Path, cfg: &Config) -> Result<Self> {
-        let daemon = DaemonClient::connect_in(dir, cfg).await?;
+        Self::connect_with(dir, &cfg.browser_config(), Eyes::new(cfg)).await
+    }
+
+    /// Connect without requiring LLM config; `eyes = None` disables `look`.
+    pub async fn connect_with(
+        dir: &std::path::Path,
+        cfg: &BrowserConfig,
+        eyes: Option<Eyes>,
+    ) -> Result<Self> {
+        let daemon = DaemonClient::connect_browser(dir, cfg).await?;
         let mut driver = Self {
             daemon,
-            eyes: Eyes::new(cfg),
+            eyes,
             tree: Vec::new(),
             tabs: Vec::new(),
             step: 0,
@@ -57,6 +64,43 @@ impl BrowserDriver {
         };
         driver.reset_session().await?;
         Ok(driver)
+    }
+
+    /// Raw daemon request with the same reconnect rules as browser actions.
+    pub async fn raw_call(&mut self, action: &str, params: Value) -> Result<DaemonReply> {
+        self.call(action, params).await
+    }
+
+    /// Capture a JPEG screenshot to `path`, return its bytes, and remove it.
+    pub async fn capture_screenshot(
+        &mut self,
+        path: &std::path::Path,
+        full_page: bool,
+    ) -> Result<Vec<u8>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let reply = self
+            .call(
+                "screenshot",
+                json!({
+                    "path": path.to_string_lossy(),
+                    "annotate": false,
+                    "fullPage": full_page,
+                    "selector": null,
+                }),
+            )
+            .await
+            .context("screenshot request")?;
+        if !reply.success {
+            bail!("screenshot failed: {}", reply.error_text());
+        }
+        let bytes = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("reading {}", path.display()))?;
+        let _ = tokio::fs::remove_file(path).await;
+        Ok(bytes)
     }
 
     /// One daemon request with the documented recovery: a broken stream costs

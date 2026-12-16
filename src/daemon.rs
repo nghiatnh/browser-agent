@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, EnvMap};
+use crate::config::{BrowserConfig, Config, EnvMap};
 
 /// The wire protocol this build was written and tested against; the daemon
 /// records the version it runs in `<session>.version`.
@@ -67,8 +67,8 @@ impl DaemonClient {
         Self::connect_in(&dir, cfg).await
     }
 
-    /// Connect to `<dir>/<session>.sock`, starting the daemon once if needed.
-    pub async fn connect_in(dir: &Path, cfg: &Config) -> Result<Self> {
+    /// Connect using browser-only settings, without requiring LLM config.
+    pub async fn connect_browser(dir: &Path, cfg: &BrowserConfig) -> Result<Self> {
         match Self::connect_at(dir, &cfg.session).await {
             Ok(client) => Ok(client),
             Err(err) => {
@@ -79,6 +79,11 @@ impl DaemonClient {
                 Self::connect_at(dir, &cfg.session).await
             }
         }
+    }
+
+    /// Connect to `<dir>/<session>.sock`, starting the daemon once if needed.
+    pub async fn connect_in(dir: &Path, cfg: &Config) -> Result<Self> {
+        Self::connect_browser(dir, &cfg.browser_config()).await
     }
 
     async fn connect_at(dir: &Path, session: &str) -> Result<Self> {
@@ -241,7 +246,7 @@ pub fn socket_dir(env: &EnvMap) -> PathBuf {
 }
 
 /// Start the daemon by running `agent-browser open about:blank` once.
-async fn bootstrap(dir: &Path, cfg: &Config) -> Result<()> {
+async fn bootstrap(dir: &Path, cfg: &BrowserConfig) -> Result<()> {
     if !cfg.browser_bin.is_file() {
         bail!(
             "{} is not a file: run ./install.sh or set --agent-browser",
