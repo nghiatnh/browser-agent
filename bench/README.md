@@ -10,7 +10,7 @@ crate, so you can run the Playwright side without building ours.
 | `mcp_bench.py <url>` | The same actions through `@playwright/mcp` over stdio, plus MCP `initialize` (npx spawn + handshake) cost and inline image size. |
 | `payload_bench.py <socket> [<out-dir>] [<base-url>]` | What the model actually sees on each stack, counted in `cl100k_base` tokens; dumps both texts for `llm_bench.py`. |
 | `llm_bench.py <ours-dump> <mcp-dump>` | Real DeepSeek prefill latency at the two prompt sizes, using the same `DEEPSEEK_*` settings as the binary. |
-| `mcp_agent.py "<task>" <start-url> [options]` | End-to-end agent loop on Playwright MCP (`--target playwright`, default) or `browser-agent mcp` (`--target browser-agent`) with the same model and per-target system prompt/tool list (steps, wall time, tokens, tool time, answer). Supports `--session <name>` and `--storage-state <file>`; optional `BENCH_EXPECT=<substring>` checks the answer and `BENCH_VERBOSE=1` prints each tool call. |
+| `mcp_agent.py "<task>" <start-url> [options]` | End-to-end agent loop on Playwright MCP (`--target playwright`, default) or `browser-agent mcp` (`--target browser-agent`) with the same model, the exact same system/user prompt, and native tool calling using the tools returned by each MCP server's `tools/list` (steps, wall time, tokens, tool time, answer). Supports `--session <name>` and `--storage-state <file>`; optional `BENCH_EXPECT=<substring>` checks the answer and `BENCH_VERBOSE=1` prints each tool call. |
 
 Requirements: Python 3.9+; Node 18+ and network access on first run for the MCP
 side; `tiktoken` only for `payload_bench.py`.

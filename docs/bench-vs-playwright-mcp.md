@@ -77,6 +77,9 @@ Lưu ý về độ tin cậy: đây là **1 lần chạy mỗi cấu hình**; la
 (±30% giữa các lần), nên chênh lệch wall time nhỏ đừng đọc quá kỹ. Số liệu browser
 layer (p50 trên 15–20 mẫu) và token là phần ổn định.
 
+Lưu ý: mục 3 dùng harness cũ; so sánh MCP công bằng với **cùng system prompt + tool
+schema lấy từ `tools/list`** nằm ở mục 6.
+
 ## 4. Kết luận
 
 **Ours thắng ở đâu**
@@ -129,54 +132,56 @@ python3 -m venv /tmp/opencode/bench/venv && /tmp/opencode/bench/venv/bin/pip ins
 /tmp/opencode/bench/venv/bin/python bench/mcp_agent.py "<task>" "<start-url>"
 ```
 
-## 6. `browser-agent mcp` vs Playwright MCP (đo lại 2026-12-16)
+## 6. `browser-agent mcp` vs Playwright MCP (đo lại 2026-12-16, sửa harness cho công bằng)
 
 Phần 1–4 so **socket trần** với Playwright MCP. Phần này so **MCP với MCP**: cùng
 external agent loop (`bench/mcp_agent.py`, model `deepseek-v4.1-flash`, temperature 0,
-tối đa 30 step, action chạy tuần tự), cùng task, cùng máy/Chrome headless. Hai bên:
+tối đa 30 step), cùng task, cùng máy/Chrome headless. Hai bên:
 
 | | `browser-agent mcp` | Playwright MCP |
 |---|---|---|
 | Tiến trình | `target/release/browser-agent mcp --session <name>` (stdio) | `npx -y @playwright/mcp@latest --headless --isolated` |
 | Browser layer | wrapper mỏng gọi daemon `agent-browser` qua unix socket | Playwright trực tiếp trong tiến trình MCP |
 | Auth | `--storage-state <file>` + tool `browser_cookies`/`browser_storage*`/`browser_auth` | `--storage-state=<file>` |
-| System prompt trong harness | mô tả 14 browser tool của ours (~540 token cho task fixture) | mô tả 11 tool của Playwright (~385 token) |
+| System prompt | **dùng chung một prompt duy nhất** (cùng user prompt, cùng rule, cùng `max_tokens`) | **dùng chung một prompt duy nhất** |
+| Tool schema | lấy từ `tools/list` của server: 18 tool (~2.4k token) | lấy từ `tools/list` của server: 25 tool (~5.5k token) |
+| Tool calling | native `tools` + `tool_choice: auto` của Chat Completions API, model gọi tool trực tiếp | native `tools` + `tool_choice: auto` của Chat Completions API |
 
-Cách đo: mỗi cấu hình chạy **2 lần** (số liệu dưới ghi `lần 1 / lần 2`). `steps` = số
-LLM call, `tool calls` = tổng số lần gọi tool, `wall` = thời gian sau `initialize`,
-`wall + init` = tổng thời gian thực tế từ lúc spawn MCP server (đến lúc trả lời), token
-lấy từ `usage` của API (prompt token là tổng cộng dồn qua các step vì history lớn dần),
-`tool time` = tổng thời gian chờ MCP tool. Bảng fixture ghi tổng `tool time`; bảng
-talk2data ghi chi tiết hơn ở dưới.
+Bản đo trước trong file này dùng hai system prompt tự viết khác nhau (`SYSTEM_OURS`
+dài hơn, có thêm rule riêng) và không gửi schema `tools/list` vào API — không so sánh
+công bằng nên đã bỏ. Harness hiện tại chỉ khác nhau đúng ở **MCP server dưới test**:
+cùng system prompt, cùng user prompt, cùng model parameters; tool list là do chính
+server quảng bá qua `tools/list` và được gửi thẳng trong field `tools` của API.
 
-Lưu ý về token: harness tự viết system prompt và **không gửi JSON schema của
-`tools/list`** vào API, nên chênh lệch ~100–150 token/call dưới đây là do system prompt
-của ours dài hơn. Trong MCP client thật, schema của ours cũng gọn hơn: 18 tool ~2.4k
-token so với 25 tool ~5.5k token của Playwright (đo bằng `tiktoken`).
+Cách đo: mỗi cấu hình chạy **2 lần** (`lần 1 / lần 2`). `steps` = số LLM call,
+`tool calls` = số tool MCP đã gọi, `wall` = thời gian sau `initialize`, `wall + init`
+= tổng từ lúc spawn MCP server, `prompt tokens` = tổng prompt token API trả về qua
+các bước (đã gồm tool schema vì gửi trong `tools`), `tool time` = tổng thời gian chờ
+MCP tool.
 
 ### 6.1 Fixture local (`tests/fixtures/*`, HTTP server 127.0.0.1)
 
 | Task | Stack | Steps | Tool calls | Wall (s) | Wall + init (s) | Prompt tok | Completion tok | Tool time (s) | Kết quả |
 |---|---|---|---|---|---|---|---|---|---|
-| `form.html`: điền Ada/Lovelace/Japan + Submit + đọc thông báo | browser-agent MCP | 5 / 5 | 6 / 6 | 9.98 / 9.08 | 9.99 / 9.09 | **4,580 / 4,577** | 299 / 280 | 3.67 / 3.35 | PASS |
-| form | Playwright MCP | 6 / 5 | 7 / 7 | **8.00 / 8.02** | 9.01 / 9.26 | 5,499 / 4,076 | 345 / 323 | **1.33 / 1.34** | PASS |
-| `async.html`: Load products, đợi catalog, liệt kê sản phẩm | browser-agent MCP | **6 / 6** | **5 / 5** | **11.48 / 11.52** | **11.48 / 11.52** | **4,730 / 4,735** | **282 / 293** | **2.87 / 2.91** | PASS |
-| async | Playwright MCP | 7 / 7 | 6 / 6 | 14.00 / 12.85 | 15.07 / 13.83 | 5,928 / 5,886 | 360 / 348 | 4.26 / 4.26 | PASS |
-| `reports.html`: đợi báo cáo, đọc Revenue + Top region | browser-agent MCP | 4 / 4 | 3 / 3 | 8.30 / 9.38 | 8.30 / 9.38 | 2,757 / 2,759 | 241 / 247 | 2.69 / 3.37 | PASS |
-| reports | Playwright MCP | 4 / 4 | 3 / 3 | **5.95 / 15.60*** | 7.00 / 16.59 | **2,310 / 2,307** | **204 / 206** | **0.61 / 0.59** | PASS |
+| `form.html`: điền Ada/Lovelace/Japan + Submit + đọc thông báo | browser-agent MCP | 7 / 7 | 6 / 6 | 13.79 / 14.12 | 13.79 / 14.12 | **23,078 / 23,091** | 433 / 396 | 3.41 / 3.48 | PASS |
+| form | Playwright MCP | 7 / 7 | 6 / 6 | **12.33 / 14.49** | 13.37 / 15.50 | 41,229 / 41,229 | 414 / 414 | **1.36 / 1.38** | PASS |
+| `async.html`: Load products, đợi catalog, liệt kê sản phẩm | browser-agent MCP | **7 / 6** | **6 / 5** | 12.74 / **11.22** | 12.74 / **11.22** | **22,281 / 18,705** | 409 / 325 | 2.15 / 2.00 | PASS |
+| async | Playwright MCP | 7 / 7 | 6 / 6 | **12.00** / 12.19 | 13.02 / 13.21 | 40,433 / 40,493 | 350 / 380 | **1.29 / 1.30** | PASS |
+| `reports.html`: đợi báo cáo, đọc Revenue + Top region | browser-agent MCP | **4 / 4** | **3 / 3** | **8.06 / 7.53** | **8.06 / 7.53** | **12,004 / 12,004** | **213 / 213** | 1.95 / 1.63 | PASS |
+| reports | Playwright MCP | 7 / 7 | 6 / 6 | 11.36 / 14.23 | 12.42 / 15.33 | 40,340 / 40,444 | 381 / 398 | **1.24 / 1.30** | PASS |
 
-\* Lần 2 của Playwright bị LLM API chậm bất thường (15.6 s); cùng cấu hình lần 1 là
-5.95 s. Wall time của task ngắn bị chi phối bởi latency LLM, không phải browser layer.
-
-- Task `async` là case trước đây ours thua rõ: giờ ours ít hơn 1 step, ít hơn ~1.2k
-  prompt token và nhanh hơn ~1.3–3.6 s mỗi lần. Lý do: observation của ours có text
-  trạng thái (`Loading catalog...`, `Catalog loaded`, tên sản phẩm) nên model quyết
-  định đúng ở step đầu, và `browser_wait_for {text_gone}` đợi bằng điều kiện thay vì
-  `wait_for {time: 3}` như Playwright (2 lần đều ~3.0 s).
-- Task `form`/`reports` ngắn: wall gần tương đương nếu tính cả init (PW trả 1.0–1.2 s
-  spawn npx/Node, ours trả ~2 s ở lần `browser_snapshot` đầu để lazy-start daemon +
-  Chrome). Tool time của ours cao hơn vì khoản lazy-start đó cộng thêm settle ngắn sau
-  action; click của ours vẫn nhanh hơn (~278 ms vs ~560 ms).
+- Token: ours thấp hơn rõ rệt ở cả 3 fixture (23k vs 41k; 19–22k vs 40k; 12k vs
+  40k). Chênh lệch chủ yếu đến từ tool schema thật: Playwright MCP quảng bá 25 tool
+  (~5.5k token/lần gọi), `browser-agent mcp` 18 tool (~2.4k token/lần gọi); cộng thêm
+  delta/compact observation của ours.
+- Wall: `async` và `reports` của ours nhanh hơn hoặc tương đương; `form` gần ngang
+  (LLM latency chi phối). `tool time` của ours cao hơn ở fixture ngắn vì
+  `browser_snapshot` đầu tiên gồm lazy-start daemon + Chrome (~1.2–2.1 s), còn
+  Playwright trả khoản spawn npx/Node ở `init` (~1.0–1.1 s) và mở Chrome ở các call sau.
+- Trong benchmark này model không được "gợi ý" theo stack nào; nó tự chọn tool từ
+  schema thật. Ví dụ Playwright dùng `browser_fill_form` (gộp 2 field trong 1 call)
+  còn ours dùng `browser_fill` cho từng field, nên số tool call của Playwright có thể
+  ít hơn dù steps ngang nhau.
 
 ### 6.2 Real site: talk2data.bioturing.com (cần login)
 
@@ -187,45 +192,33 @@ Hai bên không chạy song song.
 
 | Task | Stack | Steps | Tool calls | Wall (s) | Wall + init (s) | Prompt tok | Completion tok | Tool time (s) | Kết quả |
 |---|---|---|---|---|---|---|---|---|---|
-| Analysis: đóng popup/tour/tooltip, thêm CD3E qua Add genes, Escape, đợi dot plot, đọc legend Average expression | browser-agent MCP | 20 / 16 | 20 / 18 | 51.41 / 48.64 | 51.41 / 48.65 | 121,079 / 98,413 | 1,168 / 1,032 | 21.78 / 23.36 | PASS (CD3E, 0–1.54) |
-| Analysis | Playwright MCP | **13 / 13** | **16 / 17** | **45.59 / 48.77** | **46.78 / 49.79** | **102,635 / 112,976** | **912 / 1,135** | 24.32 / 25.57 | PASS (CD3E, 0–1.54) |
-| Studies: đóng popup, mở tab Studies, tìm GSE153075, đọc tiêu đề đầy đủ | browser-agent MCP | **7 / 8** | **7 / 8** | 25.92 / 28.72 | **25.93 / 28.72** | **20,071 / 22,917** | **479 / 533** | 16.23 / 17.41 | PASS |
-| Studies | Playwright MCP | 8 / 9 | 8 / 8 | **25.53 / 27.48** | 26.73 / 28.57 | 26,378 / 32,618 | 558 / 582 | **14.37 / 14.36** | PASS |
+| Analysis: đóng popup/tour/tooltip, thêm CD3E qua Add genes, Escape, đợi dot plot, đọc legend Average expression | browser-agent MCP | **25** / 30* | **24** / 30* | **68.82** / 116.99* | **68.82** / 117.0* | **257,815** / 335,743* | 2,062 / 3,490* | **21.79** / 50.46* | PASS / FAIL* (PASS: CD3E, 0–1.54) |
+| Analysis | Playwright MCP | 25 / 30* | 24 / 30* | 77.81 / **90.70*** | 79.06 / 91.85* | 476,071 / 562,090* | 1,898 / 2,617* | 26.13 / **27.97*** | PASS / FAIL* (PASS: CD3E, 0–1.54) |
+| Studies: đóng popup, mở tab Studies, tìm GSE153075, đọc tiêu đề đầy đủ | browser-agent MCP | **10 / 13** | **9 / 12** | **31.67 / 36.37** | 31.68 / 36.37 | **59,351 / 73,647** | **798 / 937** | 14.85 / 15.60 | PASS |
+| Studies | Playwright MCP | 13 / 12 | 12 / 11 | 37.80 / **34.99** | 38.90 / **36.01** | 131,281 / 116,403 | 1,029 / 965 | **13.87 / 12.87** | PASS |
 
-Thời gian tool trung bình 2 lần (ms, cộng các lần gọi trong phiên):
+\* Lần 2 của cả hai stack trong Analysis chạm trần **30 step** mà model chưa đưa ra
+câu trả lời cuối (model tự lặp thao tác/đợi trên trang thật, không phải crash server);
+riêng ours còn có một lần `browser_wait_for` timeout 30 s do chọn điều kiện chờ không
+bao giờ đúng. Vì vậy 2 lần/cấu hình là quá ít để nói stack nào đúng hơn trên task dài
+này; bảng ghi đủ cả lần PASS và lần FAIL thay vì bỏ lần FAIL.
 
-| Tool | Analysis Playwright | Analysis browser-agent | Studies Playwright | Studies browser-agent |
-|---|---|---|---|---|
-| `browser_click` | 11,619 | **8,782** | 4,619 | **3,816** |
-| `browser_navigate` | **7,064** | 9,610 | **7,729** | 10,286 |
-| `browser_wait_for` | 5,092 | **121** | — | — |
-| `browser_snapshot` | **854** | 2,388 | **703** | 2,086 |
-| `browser_type` / `browser_fill` | 70 | **377** | 1,311 | **421** |
-| `browser_press*` | **39** | 1,159 | — | 195 |
-| `browser_read` | — | 22 | — | 14 |
-| `browser_eval` | — | 9 | — | — |
-| `browser_take_screenshot` | 208 | **104** | — | — |
-
-- **Tool latency**: click ours nhanh hơn ~25–30% mỗi lần ở cả hai task; fill/type nhanh
-  hơn (~0.4 s vs ~1.3 s ở Studies); `wait_for` có điều kiện nhanh hơn nhiều so với
-  `wait_for {time: 5}` của Playwright. Navigate ngang nhau (cùng trang mạng thật, dao
-  động theo mạng). `browser_snapshot` đầu tiên của ours gồm lazy-start daemon + Chrome
-  (~1.3–2.4 s); Playwright trả khoản spawn npx/Node ở `init` (~1.0–1.2 s) và mở Chrome
-  rải ở các call sau. Tổng tool time Analysis: ours 22.6 s vs PW 24.9 s; Studies:
-  ours 16.8 s vs PW 14.4 s (chủ yếu do navigate chậm hơn lần chạy đó).
-- **Token**: Studies ours thắng nhất quán (20–23k vs 26–33k) do ít step hơn.
-  Analysis giờ gần ngang (98–121k vs 103–113k), trước đây ours tốn 130k vs 85k vì
-  model phải dò input Add genes bằng `browser_eval` và đọc lại tooltip ẩn; sau khi
-  compact tree gắn nhãn cho control lấy từ text container và `browser_read` lọc text
-  ẩn, các bước thừa đó biến mất, cả 2 lần đều trả đúng CD3E + legend 0–1.54.
-- **Wall**: với init, Studies gần bằng (ours 25.9/28.7 s vs PW 26.7/28.6 s), Analysis
-  ours chậm hơn ~0.7–4.6 s do lần lượt 20/16 step vs 13/13 step của model (mỗi step
-  LLM ~1.1–2.0 s). LLM latency và số step do model quyết định vẫn là yếu tố chi phối
-  lớn nhất; 2 lần chạy chưa đủ kết luận thống kê.
-- **Độ đúng**: cả 8 lần talk2data đều PASS; Analysis trả đúng CD3E + legend Average
-  expression 0–1.54; Studies trả đúng tiêu đề
-  `Co-emergence of cardiac and gut tissues promotes cardiomyocyte maturation within human iPSC-derived organoids`.
-  Cả 12 lần fixture cũng PASS.
+- **Token**: với cùng prompt, ours thấp hơn ở mọi cặp chạy: Analysis 258k/336k vs
+  476k/562k (~46–40% thấp hơn); Studies 59–74k vs 116–131k (~48–37% thấp hơn). Phần
+  lớn là 18 vs 25 tool schema và observation compact/delta; ngay cả khi cùng 25/30
+  step, prompt token mỗi lần gọi của Playwright vẫn cao hơn ~2.5–3k token.
+- **Tool latency**: click ours nhanh hơn (Analysis lần PASS 7.5 s vs 10.4 s; Studies
+  ~3.0 s vs ~4.0 s), fill/type cũng nhanh hơn; `browser_snapshot` đầu tiên của ours
+  gồm lazy-start Chrome (~1.5–2.0 s) nên tổng tool time Studies của ours nhỉnh hơn
+  (~14.9–15.6 s vs ~12.9–13.9 s). Navigate ngang nhau (cùng trang mạng thật, dao động
+  theo mạng).
+- **Wall**: lần PASS Analysis ours nhanh hơn (68.8 s vs 77.8 s); Studies lần 1 ours
+  nhanh hơn (31.7 s vs 37.8 s), lần 2 chậm hơn nhẹ (36.4 s vs 35.0 s). Số step do
+  model quyết định (10–30) và LLM latency (~2–3 s/call ở task dài) chi phối wall
+  lớn hơn tool time.
+- **Độ đúng**: 12 lần fixture đều PASS. Talk2data: Studies 4/4 PASS, trả đúng tiêu đề
+  `Co-emergence of cardiac and gut tissues promotes cardiomyocyte maturation within human iPSC-derived organoids`;
+  Analysis mỗi stack 1/2 PASS, lần PASS trả đúng CD3E + legend 0–1.54.
 
 ### 6.3 Nguyên nhân các case ours từng tệ hơn và đã sửa
 
@@ -248,7 +241,7 @@ Thời gian tool trung bình 2 lần (ms, cộng các lần gọi trong phiên):
 7. Đổi URL bằng `pushState` (SPA) làm action trả full tree dù cây gần như không đổi →
    vẫn hiển thị diff trên cây nén; `browser_snapshot {full:true}` mới bắt buộc full.
 8. `browser_read` của daemon trả cả text trong DOM ẩn (`display:none`, opacity 0,
-   tooltip/dropdown còn sót) → MCP/CLI đọc text qua bộ lọc visibility (computed style +
+   tooltip/dropdown còn sót) → đọc text qua bộ lọc visibility (computed style +
    bounding box), nên model không bị tooltip ẩn dẫn sang vòng lặp đóng popup.
 
 ### 6.4 Cách chạy lại
