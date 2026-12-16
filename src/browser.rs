@@ -781,7 +781,7 @@ fn full_snapshot_tree(data: &Value) -> Option<String> {
     }
 }
 
-fn tabs_from(data: &Value) -> Vec<TabInfo> {
+pub(crate) fn tabs_from(data: &Value) -> Vec<TabInfo> {
     data.get("tabs")
         .and_then(Value::as_array)
         .map(|items| {

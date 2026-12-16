@@ -1,6 +1,8 @@
 //! MCP tool result types, tool schemas, and argument decoding.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+use crate::llm::{validate_action_semantics, Action};
 
 /// Result of one MCP `tools/call`.
 #[derive(Debug, Clone)]
@@ -241,6 +243,275 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// One validated MCP tool call, ready to execute against the browser session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodedCall {
+    Action(Action),
+    Snapshot { full: bool },
+    TabsList,
+    Screenshot { full_page: bool },
+}
+
+pub fn decode_tool_call(name: &str, args: &Value) -> Result<DecodedCall, String> {
+    let map = args
+        .as_object()
+        .ok_or_else(|| format!("{name}: arguments must be an object"))?;
+    match name {
+        "browser_navigate" => {
+            reject_unknown(name, map, &["url"])?;
+            let url = required_string(name, map, "url")?;
+            into_action(Action::Navigate { url })
+        }
+        "browser_navigate_back" => {
+            reject_unknown(name, map, &[])?;
+            into_action(Action::Back)
+        }
+        "browser_snapshot" => {
+            reject_unknown(name, map, &["full"])?;
+            Ok(DecodedCall::Snapshot {
+                full: optional_bool(name, map, "full")?.unwrap_or(false),
+            })
+        }
+        "browser_click" => {
+            reject_unknown(name, map, &["ref"])?;
+            let element = ref_arg(name, map)?;
+            into_action(Action::Click { element })
+        }
+        "browser_fill" => {
+            reject_unknown(name, map, &["ref", "text"])?;
+            let element = ref_arg(name, map)?;
+            let text = required_string(name, map, "text")?;
+            into_action(Action::Fill { element, text })
+        }
+        "browser_type" => {
+            reject_unknown(name, map, &["ref", "text", "submit"])?;
+            let element = ref_arg(name, map)?;
+            let text = required_string(name, map, "text")?;
+            let enter = optional_bool(name, map, "submit")?.unwrap_or(false);
+            into_action(Action::TypeText {
+                element,
+                text,
+                enter,
+            })
+        }
+        "browser_select" => {
+            reject_unknown(name, map, &["ref", "value"])?;
+            let element = ref_arg(name, map)?;
+            let value = required_string(name, map, "value")?;
+            into_action(Action::Select { element, value })
+        }
+        "browser_press" => {
+            reject_unknown(name, map, &["key"])?;
+            let key = required_string(name, map, "key")?;
+            into_action(Action::Press { key })
+        }
+        "browser_scroll" => {
+            reject_unknown(name, map, &["delta_y"])?;
+            let delta_y = match map.get("delta_y") {
+                Some(Value::Number(number)) => number
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        format!("{name}.delta_y must be a finite number")
+                    })?,
+                Some(_) => return Err(format!("{name}.delta_y must be a finite number")),
+                None => return Err(format!("{name}.delta_y is required")),
+            };
+            into_action(Action::Scroll { delta_y })
+        }
+        "browser_wait_for" => {
+            reject_unknown(
+                name,
+                map,
+                &[
+                    "selector",
+                    "state",
+                    "text",
+                    "text_gone",
+                    "url",
+                    "script",
+                    "timeout_ms",
+                ],
+            )?;
+            let selector = optional_string(name, map, "selector")?;
+            let state = optional_string(name, map, "state")?;
+            let text = optional_string(name, map, "text")?;
+            let text_gone = optional_string(name, map, "text_gone")?;
+            let url = optional_string(name, map, "url")?;
+            let script = optional_string(name, map, "script")?;
+            let timeout_ms = optional_u64(name, map, "timeout_ms")?;
+            into_action(Action::WaitFor {
+                selector,
+                state,
+                text,
+                text_gone,
+                url,
+                script,
+                timeout_ms,
+            })
+        }
+        "browser_read" => {
+            reject_unknown(name, map, &["selector"])?;
+            let selector = optional_string(name, map, "selector")?;
+            into_action(Action::Read { selector })
+        }
+        "browser_eval" => {
+            reject_unknown(name, map, &["script"])?;
+            let script = required_string(name, map, "script")?;
+            into_action(Action::Eval { script })
+        }
+        "browser_tabs" => {
+            reject_unknown(name, map, &["action", "tab_id", "url"])?;
+            let action = required_string(name, map, "action")?;
+            match action.as_str() {
+                "list" => {
+                    reject_for_action(name, map, &["tab_id", "url"], "list")?;
+                    Ok(DecodedCall::TabsList)
+                }
+                "new" => {
+                    reject_for_action(name, map, &["tab_id"], "new")?;
+                    let url = optional_string(name, map, "url")?;
+                    into_action(Action::TabNew { url })
+                }
+                "switch" => {
+                    reject_for_action(name, map, &["url"], "switch")?;
+                    let tab_id = required_non_empty_string(name, map, "tab_id")?;
+                    into_action(Action::TabSwitch { tab_id })
+                }
+                "close" => {
+                    reject_for_action(name, map, &["url"], "close")?;
+                    let tab_id = optional_string(name, map, "tab_id")?;
+                    if let Some(id) = &tab_id {
+                        if id.trim().is_empty() {
+                            return Err(format!(
+                                "{name}.tab_id must be a non-empty tab id such as t1"
+                            ));
+                        }
+                    }
+                    into_action(Action::TabClose { tab_id })
+                }
+                other => Err(format!(
+                    "{name}.action must be list, new, switch or close (got `{other}`)"
+                )),
+            }
+        }
+        "browser_take_screenshot" => {
+            reject_unknown(name, map, &["full_page"])?;
+            Ok(DecodedCall::Screenshot {
+                full_page: optional_bool(name, map, "full_page")?.unwrap_or(false),
+            })
+        }
+        "browser_cookies" | "browser_storage" | "browser_storage_state" | "browser_auth" => {
+            Err(format!("tool {name} is not implemented yet"))
+        }
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+fn into_action(action: Action) -> Result<DecodedCall, String> {
+    let problems = validate_action_semantics(&action);
+    if problems.is_empty() {
+        Ok(DecodedCall::Action(action))
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+fn reject_unknown(
+    name: &str,
+    map: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), String> {
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{name}: unknown argument `{key}`"));
+        }
+    }
+    Ok(())
+}
+
+fn reject_for_action(
+    name: &str,
+    map: &Map<String, Value>,
+    rejected: &[&str],
+    action: &str,
+) -> Result<(), String> {
+    for key in rejected {
+        if map.contains_key(*key) {
+            return Err(format!(
+                "{name}: argument `{key}` is not valid for action `{action}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn required_string(name: &str, map: &Map<String, Value>, field: &str) -> Result<String, String> {
+    match map.get(field) {
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(format!("{name}.{field} must be a string")),
+        None => Err(format!("{name}.{field} is required")),
+    }
+}
+
+fn required_non_empty_string(
+    name: &str,
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<String, String> {
+    let value = required_string(name, map, field)?;
+    if value.trim().is_empty() {
+        Err(format!("{name}.{field} must be a non-empty string"))
+    } else {
+        Ok(value)
+    }
+}
+
+fn ref_arg(name: &str, map: &Map<String, Value>) -> Result<String, String> {
+    let value = required_string(name, map, "ref")?;
+    if value.trim().is_empty() {
+        Err(format!(
+            "{name}.ref must be a non-empty ref such as @e12 from browser_snapshot"
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
+fn optional_string(
+    name: &str,
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, String> {
+    match map.get(field) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("{name}.{field} must be a string")),
+    }
+}
+
+fn optional_bool(
+    name: &str,
+    map: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<bool>, String> {
+    match map.get(field) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{name}.{field} must be a boolean")),
+    }
+}
+
+fn optional_u64(name: &str, map: &Map<String, Value>, field: &str) -> Result<Option<u64>, String> {
+    match map.get(field) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{name}.{field} must be a non-negative integer")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +548,195 @@ mod tests {
         assert_eq!(tool_names().len(), 18);
         for def in tool_definitions() {
             assert_eq!(def["inputSchema"]["type"], "object", "{def}");
+        }
+    }
+
+    #[test]
+    fn decode_maps_core_tools_to_expected_actions() {
+        assert_eq!(
+            decode_tool_call("browser_click", &json!({"ref": "e12"})).unwrap(),
+            DecodedCall::Action(Action::Click { element: "e12".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_type", &json!({"ref": "@e2", "text": "x", "submit": true}))
+                .unwrap(),
+            DecodedCall::Action(Action::TypeText {
+                element: "@e2".into(),
+                text: "x".into(),
+                enter: true,
+            })
+        );
+        assert_eq!(
+            decode_tool_call("browser_type", &json!({"ref": "@e2", "text": "x"})).unwrap(),
+            DecodedCall::Action(Action::TypeText {
+                element: "@e2".into(),
+                text: "x".into(),
+                enter: false,
+            })
+        );
+        assert_eq!(
+            decode_tool_call("browser_scroll", &json!({"delta_y": -300})).unwrap(),
+            DecodedCall::Action(Action::Scroll { delta_y: -300.0 })
+        );
+        assert_eq!(
+            decode_tool_call("browser_wait_for", &json!({"text": "ready"})).unwrap(),
+            DecodedCall::Action(Action::WaitFor {
+                selector: None,
+                state: None,
+                text: Some("ready".into()),
+                text_gone: None,
+                url: None,
+                script: None,
+                timeout_ms: None,
+            })
+        );
+        assert_eq!(
+            decode_tool_call("browser_read", &json!({"selector": ".x"})).unwrap(),
+            DecodedCall::Action(Action::Read { selector: Some(".x".into()) })
+        );
+        assert_eq!(
+            decode_tool_call("browser_navigate", &json!({"url": "https://example.com"})).unwrap(),
+            DecodedCall::Action(Action::Navigate { url: "https://example.com".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_navigate_back", &json!({})).unwrap(),
+            DecodedCall::Action(Action::Back)
+        );
+        assert_eq!(
+            decode_tool_call("browser_fill", &json!({"ref": "@e1", "text": "Ada"})).unwrap(),
+            DecodedCall::Action(Action::Fill { element: "@e1".into(), text: "Ada".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_select", &json!({"ref": "@e1", "value": "JP"})).unwrap(),
+            DecodedCall::Action(Action::Select { element: "@e1".into(), value: "JP".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_press", &json!({"key": "Enter"})).unwrap(),
+            DecodedCall::Action(Action::Press { key: "Enter".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_eval", &json!({"script": "document.title"})).unwrap(),
+            DecodedCall::Action(Action::Eval { script: "document.title".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_snapshot", &json!({})).unwrap(),
+            DecodedCall::Snapshot { full: false }
+        );
+        assert_eq!(
+            decode_tool_call("browser_snapshot", &json!({"full": true})).unwrap(),
+            DecodedCall::Snapshot { full: true }
+        );
+        assert_eq!(
+            decode_tool_call("browser_take_screenshot", &json!({})).unwrap(),
+            DecodedCall::Screenshot { full_page: false }
+        );
+        assert_eq!(
+            decode_tool_call("browser_take_screenshot", &json!({"full_page": true})).unwrap(),
+            DecodedCall::Screenshot { full_page: true }
+        );
+        assert_eq!(
+            decode_tool_call("browser_tabs", &json!({"action": "list"})).unwrap(),
+            DecodedCall::TabsList
+        );
+        assert_eq!(
+            decode_tool_call("browser_tabs", &json!({"action": "new"})).unwrap(),
+            DecodedCall::Action(Action::TabNew { url: None })
+        );
+        assert_eq!(
+            decode_tool_call("browser_tabs", &json!({"action": "new", "url": "https://x/"}))
+                .unwrap(),
+            DecodedCall::Action(Action::TabNew { url: Some("https://x/".into()) })
+        );
+        assert_eq!(
+            decode_tool_call("browser_tabs", &json!({"action": "switch", "tab_id": "t2"}))
+                .unwrap(),
+            DecodedCall::Action(Action::TabSwitch { tab_id: "t2".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_tabs", &json!({"action": "close"})).unwrap(),
+            DecodedCall::Action(Action::TabClose { tab_id: None })
+        );
+        assert_eq!(
+            decode_tool_call("browser_tabs", &json!({"action": "close", "tab_id": "t2"}))
+                .unwrap(),
+            DecodedCall::Action(Action::TabClose { tab_id: Some("t2".into()) })
+        );
+        let err = decode_tool_call("browser_tabs", &json!({"action": "switch"})).unwrap_err();
+        assert!(err.contains("tab_id"), "{err}");
+    }
+
+    #[test]
+    fn decode_rejects_unknown_fields_and_missing_required_args() {
+        let err = decode_tool_call("browser_click", &json!({})).unwrap_err();
+        assert!(err.contains("ref"), "{err}");
+        let err = decode_tool_call("browser_click", &json!({"ref": ""})).unwrap_err();
+        assert!(err.contains("ref"), "{err}");
+        let err = decode_tool_call(
+            "browser_navigate",
+            &json!({"url": "https://x/", "typo": 1}),
+        )
+        .unwrap_err();
+        assert!(err.contains("typo"), "{err}");
+        let err = decode_tool_call("browser_press", &json!({"key": ""})).unwrap_err();
+        assert!(err.to_lowercase().contains("press"), "{err}");
+        let err = decode_tool_call("browser_click", &json!({"ref": 5})).unwrap_err();
+        assert!(err.contains("ref"), "{err}");
+        let err = decode_tool_call("browser_read", &json!({"selector": 5})).unwrap_err();
+        assert!(err.contains("selector"), "{err}");
+    }
+
+    #[test]
+    fn decode_wait_for_requires_exactly_one_condition_and_state_with_selector() {
+        assert!(decode_tool_call("browser_wait_for", &json!({})).is_err());
+        assert!(decode_tool_call(
+            "browser_wait_for",
+            &json!({"text": "a", "url": "https://x/"})
+        )
+        .is_err());
+        assert!(decode_tool_call(
+            "browser_wait_for",
+            &json!({"text": "a", "state": "visible"})
+        )
+        .is_err());
+        assert!(decode_tool_call(
+            "browser_wait_for",
+            &json!({"selector": "#x", "timeout_ms": 0})
+        )
+        .is_err());
+        assert!(decode_tool_call(
+            "browser_wait_for",
+            &json!({"selector": "#x", "timeout_ms": 60001})
+        )
+        .is_err());
+        assert!(decode_tool_call(
+            "browser_wait_for",
+            &json!({"selector": "#x", "state": "bogus"})
+        )
+        .is_err());
+        assert!(decode_tool_call(
+            "browser_wait_for",
+            &json!({"text": "a", "timeout_ms": 5000})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn decode_read_rejects_ref_selector_and_navigate_rejects_bad_scheme() {
+        let err = decode_tool_call("browser_read", &json!({"selector": "@e1"})).unwrap_err();
+        assert!(err.contains("CSS"), "{err}");
+        let err = decode_tool_call("browser_navigate", &json!({"url": "ftp://x"})).unwrap_err();
+        assert!(err.contains("http"), "{err}");
+    }
+
+    #[test]
+    fn decode_accepts_type_without_submit_and_rejects_look_finish_wait() {
+        assert!(matches!(
+            decode_tool_call("browser_type", &json!({"ref": "e1", "text": "a"})).unwrap(),
+            DecodedCall::Action(Action::TypeText { enter: false, .. })
+        ));
+        for name in ["browser_look", "browser_finish", "browser_wait"] {
+            let err = decode_tool_call(name, &json!({})).unwrap_err();
+            assert!(err.to_lowercase().contains("unknown tool"), "{name}: {err}");
         }
     }
 }

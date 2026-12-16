@@ -108,9 +108,22 @@ impl Observation {
     /// Prompt block for this observation; `previous_prompt_step` is the 1-based
     /// step whose tree the model last saw.
     pub fn render_for_prompt(&self, previous_prompt_step: Option<usize>) -> String {
-        let step = previous_prompt_step
+        let label = previous_prompt_step
             .map(|step| format!("step {step}"))
             .unwrap_or_else(|| "the previous step".to_string());
+        self.render(&label)
+    }
+
+    /// MCP block for this observation; labels refer to snapshot numbers instead
+    /// of agent steps.
+    pub fn render_for_mcp(&self, previous_snapshot: Option<usize>) -> String {
+        let label = previous_snapshot
+            .map(|snapshot| format!("snapshot {snapshot}"))
+            .unwrap_or_else(|| "the previous snapshot".to_string());
+        self.render(&label)
+    }
+
+    fn render(&self, label: &str) -> String {
         let mut out = String::new();
         let url_display = if self.url.is_empty() {
             "?".to_string()
@@ -145,7 +158,7 @@ impl Observation {
         }
         match &self.delta {
             TreeDelta::Unchanged => out.push_str(&format!(
-                "DOM: unchanged since {step}; refs are still valid.\n"
+                "DOM: unchanged since {label}; refs are still valid.\n"
             )),
             TreeDelta::Full(lines) => {
                 out.push_str(&format!("DOM ({} lines):\n", lines.len()));
@@ -155,10 +168,10 @@ impl Observation {
                 }
             }
             TreeDelta::Hunk { lines, .. } => {
-                render_changes(&mut out, &step, &self.removed, lines);
+                render_changes(&mut out, label, &self.removed, lines);
             }
             TreeDelta::Diff { removed, added } => {
-                render_changes(&mut out, &step, removed, added);
+                render_changes(&mut out, label, removed, added);
             }
         }
         out
@@ -218,6 +231,24 @@ fn compact_url(url: &str) -> String {
             out.push('#');
             out.push_str(fragment);
         }
+    }
+    out
+}
+
+/// Compact tab list for `browser_tabs action=list`.
+pub fn format_tabs(tabs: &[TabInfo]) -> String {
+    if tabs.is_empty() {
+        return "no tabs".to_string();
+    }
+    let mut out = String::new();
+    for tab in tabs {
+        let mark = if tab.active { '*' } else { ' ' };
+        out.push_str(&format!(
+            "  {mark} [{}] {} — {}\n",
+            tab.id,
+            tab.title,
+            compact_url(&tab.url)
+        ));
     }
     out
 }
@@ -941,5 +972,54 @@ mod tests {
         obs.note = Some("url/tabs not in snapshot response".to_string());
         let text = obs.render_for_prompt(Some(1));
         assert!(text.contains("NOTE: url/tabs"), "{text}");
+    }
+
+    #[test]
+    fn mcp_render_unchanged_references_previous_snapshot() {
+        let obs = obs_with(TreeDelta::Unchanged, prev_fixture());
+        let text = obs.render_for_mcp(Some(1));
+        assert!(text.contains("unchanged since snapshot 1"), "{text}");
+        assert!(text.contains("refs are still valid"), "{text}");
+        assert!(!text.contains("step 1"), "{text}");
+    }
+
+    #[test]
+    fn render_for_mcp_diff_uses_snapshot_label_and_compact_lines() {
+        let obs = obs_with(
+            TreeDelta::Diff {
+                removed: vec!["- link \"Old\" [ref=e2]".to_string()],
+                added: vec!["- link \"New\" [ref=e5]".to_string()],
+            },
+            vec!["- link \"New\" [ref=e5]".to_string()],
+        );
+        let text = obs.render_for_mcp(Some(2));
+        assert!(text.contains("DOM CHANGE since snapshot 2"), "{text}");
+        assert!(text.contains("- link \"Old\" @e2"), "{text}");
+        assert!(text.contains("- link \"New\" @e5"), "{text}");
+        assert!(text.contains("from snapshot 2 are still valid"), "{text}");
+        assert!(!text.contains("step 2"), "{text}");
+    }
+
+    #[test]
+    fn format_tabs_marks_active_tab_and_compacts_url() {
+        let long = "https://example.com/search?q=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ&page=2";
+        let tabs = vec![
+            TabInfo {
+                id: "t1".to_string(),
+                title: "Search".to_string(),
+                url: long.to_string(),
+                active: true,
+            },
+            TabInfo {
+                id: "t2".to_string(),
+                title: "Docs".to_string(),
+                url: "https://docs.test/x".to_string(),
+                active: false,
+            },
+        ];
+        let text = format_tabs(&tabs);
+        assert!(text.contains("* [t1] Search — https://example.com/search?q=abcdefghijklmnopqrstuvwx…(98 chars)&page=2"), "{text}");
+        assert!(text.contains("  [t2] Docs — https://docs.test/x"), "{text}");
+        assert!(!text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "{text}");
     }
 }

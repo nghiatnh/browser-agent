@@ -322,86 +322,6 @@ pub fn validate_actions(
             Action::TypeText { element, .. } | Action::Select { element, .. } => {
                 check_ref(&mut problems, ref_known, element)
             }
-            Action::Navigate { url } => {
-                let url = url.trim();
-                let ok = url.starts_with("http://")
-                    || url.starts_with("https://")
-                    || url == "about:blank"
-                    || url.starts_with("file://");
-                if !ok {
-                    problems.push(format!(
-                        "navigate url `{url}` needs an http:// or https:// prefix"
-                    ));
-                }
-            }
-            Action::Wait { .. } => problems.push(
-                "wait ms is not allowed: use wait_for with a condition \
-                 (text, text_gone, selector, url or script) instead of guessing milliseconds"
-                    .to_string(),
-            ),
-            Action::WaitFor {
-                selector,
-                state,
-                text,
-                text_gone,
-                url,
-                script,
-                timeout_ms,
-            } => {
-                let conditions = [
-                    selector.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                    text.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                    text_gone.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                    url.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                    script.as_deref().is_some_and(|value| !value.trim().is_empty()),
-                ];
-                if conditions.iter().filter(|set| **set).count() != 1 {
-                    problems.push(
-                        "wait_for needs exactly one condition: selector, text, text_gone, url or script"
-                            .to_string(),
-                    );
-                }
-                if state.is_some() && conditions[0] == false {
-                    problems.push(
-                        "wait_for state only applies together with selector".to_string(),
-                    );
-                }
-                if let Some(state) = state {
-                    if !matches!(state.as_str(), "visible" | "hidden" | "attached" | "detached") {
-                        problems.push(format!(
-                            "wait_for state `{state}` must be visible, hidden, attached or detached"
-                        ));
-                    }
-                }
-                if let Some(timeout) = timeout_ms {
-                    if *timeout == 0 || *timeout > 60_000 {
-                        problems.push(format!(
-                            "wait_for timeout_ms must be between 1 and 60000, got {timeout}"
-                        ));
-                    }
-                }
-            }
-            Action::Press { key } if key.trim().is_empty() => {
-                problems.push("press needs a key name, e.g. `Enter`".to_string());
-            }
-            Action::Eval { script } if script.trim().is_empty() => {
-                problems.push("eval needs a script".to_string());
-            }
-            Action::Read {
-                selector: Some(selector),
-            } if selector.trim().starts_with('@') => problems.push(
-                "read selector must be CSS, not a ref; use read without selector for the page text, \
-                 or eval with a CSS selector"
-                    .to_string(),
-            ),
-            Action::Look { question } if question.trim().is_empty() => {
-                problems.push("look needs a question about the screenshot".to_string());
-            }
-            Action::Scroll { delta_y } if !delta_y.is_finite() || delta_y.abs() > 20_000.0 => {
-                problems.push(format!(
-                    "scroll delta_y `{delta_y}` is out of range (|delta_y| <= 20000)"
-                ));
-            }
             Action::TabSwitch { tab_id } => {
                 if !tab_known(tab_id) {
                     problems.push(format!(
@@ -429,13 +349,102 @@ pub fn validate_actions(
                     );
                 }
             }
-            Action::Finish { final_answer } if final_answer.trim().is_empty() => {
-                problems.push(
-                    "finish final_answer is empty; write the answer the user asked for".to_string(),
-                );
-            }
             _ => {}
         }
+        problems.extend(validate_action_semantics(action));
+    }
+    problems
+}
+
+/// Action-local rules that do not depend on the current snapshot or tabs, so
+/// both the agent loop and the MCP tool decoder can share them.
+pub fn validate_action_semantics(action: &Action) -> Vec<String> {
+    let mut problems = Vec::new();
+    match action {
+        Action::Navigate { url } => {
+            let url = url.trim();
+            let ok = url.starts_with("http://")
+                || url.starts_with("https://")
+                || url == "about:blank"
+                || url.starts_with("file://");
+            if !ok {
+                problems.push(format!(
+                    "navigate url `{url}` needs an http:// or https:// prefix"
+                ));
+            }
+        }
+        Action::Wait { .. } => problems.push(
+            "wait ms is not allowed: use wait_for with a condition \
+             (text, text_gone, selector, url or script) instead of guessing milliseconds"
+                .to_string(),
+        ),
+        Action::WaitFor {
+            selector,
+            state,
+            text,
+            text_gone,
+            url,
+            script,
+            timeout_ms,
+        } => {
+            let conditions = [
+                selector.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                text.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                text_gone.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                url.as_deref().is_some_and(|value| !value.trim().is_empty()),
+                script.as_deref().is_some_and(|value| !value.trim().is_empty()),
+            ];
+            if conditions.iter().filter(|set| **set).count() != 1 {
+                problems.push(
+                    "wait_for needs exactly one condition: selector, text, text_gone, url or script"
+                        .to_string(),
+                );
+            }
+            if state.is_some() && !conditions[0] {
+                problems.push("wait_for state only applies together with selector".to_string());
+            }
+            if let Some(state) = state {
+                if !matches!(state.as_str(), "visible" | "hidden" | "attached" | "detached") {
+                    problems.push(format!(
+                        "wait_for state `{state}` must be visible, hidden, attached or detached"
+                    ));
+                }
+            }
+            if let Some(timeout) = timeout_ms {
+                if *timeout == 0 || *timeout > 60_000 {
+                    problems.push(format!(
+                        "wait_for timeout_ms must be between 1 and 60000, got {timeout}"
+                    ));
+                }
+            }
+        }
+        Action::Press { key } if key.trim().is_empty() => {
+            problems.push("press needs a key name, e.g. `Enter`".to_string());
+        }
+        Action::Eval { script } if script.trim().is_empty() => {
+            problems.push("eval needs a script".to_string());
+        }
+        Action::Read {
+            selector: Some(selector),
+        } if selector.trim().starts_with('@') => problems.push(
+            "read selector must be CSS, not a ref; use read without selector for the page text, \
+             or eval with a CSS selector"
+                .to_string(),
+        ),
+        Action::Look { question } if question.trim().is_empty() => {
+            problems.push("look needs a question about the screenshot".to_string());
+        }
+        Action::Scroll { delta_y } if !delta_y.is_finite() || delta_y.abs() > 20_000.0 => {
+            problems.push(format!(
+                "scroll delta_y `{delta_y}` is out of range (|delta_y| <= 20000)"
+            ));
+        }
+        Action::Finish { final_answer } if final_answer.trim().is_empty() => {
+            problems.push(
+                "finish final_answer is empty; write the answer the user asked for".to_string(),
+            );
+        }
+        _ => {}
     }
     problems
 }
