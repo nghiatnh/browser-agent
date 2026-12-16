@@ -1,6 +1,7 @@
 //! MCP tool result types, tool schemas, and argument decoding.
 
 use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
 
 use crate::llm::{validate_action_semantics, Action};
 
@@ -245,11 +246,49 @@ pub fn tool_definitions() -> Vec<Value> {
 
 /// One validated MCP tool call, ready to execute against the browser session.
 #[derive(Debug, Clone, PartialEq)]
+pub enum CookieOp {
+    Get,
+    Set { cookie: Value },
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StorageOp {
+    Get { kind: String, key: Option<String> },
+    Set { kind: String, key: String, value: String },
+    Clear { kind: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StateOp {
+    Save { name: String },
+    Load { name: String },
+    List,
+    Show { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AuthOp {
+    List,
+    Show { name: String },
+    Login {
+        name: String,
+        url: Option<String>,
+        no_navigate: bool,
+    },
+    Delete { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum DecodedCall {
     Action(Action),
     Snapshot { full: bool },
     TabsList,
     Screenshot { full_page: bool },
+    Cookies(CookieOp),
+    Storage(StorageOp),
+    StorageState(StateOp),
+    Auth(AuthOp),
 }
 
 pub fn decode_tool_call(name: &str, args: &Value) -> Result<DecodedCall, String> {
@@ -401,11 +440,245 @@ pub fn decode_tool_call(name: &str, args: &Value) -> Result<DecodedCall, String>
                 full_page: optional_bool(name, map, "full_page")?.unwrap_or(false),
             })
         }
-        "browser_cookies" | "browser_storage" | "browser_storage_state" | "browser_auth" => {
-            Err(format!("tool {name} is not implemented yet"))
-        }
+        "browser_cookies" => decode_cookies(name, map),
+        "browser_storage" => decode_storage(name, map),
+        "browser_storage_state" => decode_storage_state(name, map),
+        "browser_auth" => decode_auth(name, map),
         other => Err(format!("unknown tool: {other}")),
     }
+}
+
+fn decode_cookies(name: &str, map: &Map<String, Value>) -> Result<DecodedCall, String> {
+    let action = required_string(name, map, "action")?;
+    match action.as_str() {
+        "get" => {
+            reject_unknown(name, map, &["action"])?;
+            Ok(DecodedCall::Cookies(CookieOp::Get))
+        }
+        "clear" => {
+            reject_unknown(name, map, &["action"])?;
+            Ok(DecodedCall::Cookies(CookieOp::Clear))
+        }
+        "set" => {
+            reject_unknown(
+                name,
+                map,
+                &[
+                    "action",
+                    "name",
+                    "value",
+                    "url",
+                    "domain",
+                    "path",
+                    "http_only",
+                    "secure",
+                    "same_site",
+                    "expires",
+                ],
+            )?;
+            let cookie_name = required_non_empty_string(name, map, "name")?;
+            let value = required_string(name, map, "value")?;
+            let mut cookie = Map::new();
+            cookie.insert("name".to_string(), json!(cookie_name));
+            cookie.insert("value".to_string(), json!(value));
+            for field in ["url", "domain", "path"] {
+                if let Some(value) = optional_string(name, map, field)? {
+                    cookie.insert(field.to_string(), json!(value));
+                }
+            }
+            if let Some(value) = optional_bool(name, map, "http_only")? {
+                cookie.insert("httpOnly".to_string(), json!(value));
+            }
+            if let Some(value) = optional_bool(name, map, "secure")? {
+                cookie.insert("secure".to_string(), json!(value));
+            }
+            if let Some(same_site) = optional_string(name, map, "same_site")? {
+                if !matches!(same_site.as_str(), "Strict" | "Lax" | "None") {
+                    return Err(format!(
+                        "{name}.same_site must be Strict, Lax or None"
+                    ));
+                }
+                cookie.insert("sameSite".to_string(), json!(same_site));
+            }
+            if let Some(expires) = map.get("expires") {
+                if !expires.as_f64().is_some_and(f64::is_finite) {
+                    return Err(format!("{name}.expires must be a number"));
+                }
+                cookie.insert("expires".to_string(), expires.clone());
+            }
+            Ok(DecodedCall::Cookies(CookieOp::Set {
+                cookie: Value::Object(cookie),
+            }))
+        }
+        other => Err(format!(
+            "{name}.action must be get, set or clear (got `{other}`)"
+        )),
+    }
+}
+
+fn storage_kind(name: &str, map: &Map<String, Value>) -> Result<String, String> {
+    let kind = optional_string(name, map, "kind")?.unwrap_or_else(|| "local".to_string());
+    if !matches!(kind.as_str(), "local" | "session") {
+        return Err(format!(
+            "{name}.kind must be local or session (got `{kind}`)"
+        ));
+    }
+    Ok(kind)
+}
+
+fn decode_storage(name: &str, map: &Map<String, Value>) -> Result<DecodedCall, String> {
+    let action = required_string(name, map, "action")?;
+    match action.as_str() {
+        "get" => {
+            reject_unknown(name, map, &["action", "kind", "key"])?;
+            let kind = storage_kind(name, map)?;
+            let key = optional_string(name, map, "key")?;
+            Ok(DecodedCall::Storage(StorageOp::Get { kind, key }))
+        }
+        "set" => {
+            reject_unknown(name, map, &["action", "kind", "key", "value"])?;
+            let kind = storage_kind(name, map)?;
+            let key = required_non_empty_string(name, map, "key")?;
+            let value = required_string(name, map, "value")?;
+            Ok(DecodedCall::Storage(StorageOp::Set { kind, key, value }))
+        }
+        "clear" => {
+            reject_unknown(name, map, &["action", "kind"])?;
+            let kind = storage_kind(name, map)?;
+            Ok(DecodedCall::Storage(StorageOp::Clear { kind }))
+        }
+        other => Err(format!(
+            "{name}.action must be get, set or clear (got `{other}`)"
+        )),
+    }
+}
+
+fn decode_storage_state(name: &str, map: &Map<String, Value>) -> Result<DecodedCall, String> {
+    let action = required_string(name, map, "action")?;
+    match action.as_str() {
+        "list" => {
+            reject_unknown(name, map, &["action"])?;
+            Ok(DecodedCall::StorageState(StateOp::List))
+        }
+        "save" | "load" | "show" => {
+            reject_unknown(name, map, &["action", "name"])?;
+            let state_name = required_non_empty_string(name, map, "name")?;
+            validate_state_name(&state_name)?;
+            let op = match action.as_str() {
+                "save" => StateOp::Save { name: state_name },
+                "load" => StateOp::Load { name: state_name },
+                _ => StateOp::Show { name: state_name },
+            };
+            Ok(DecodedCall::StorageState(op))
+        }
+        other => Err(format!(
+            "{name}.action must be save, load, list or show (got `{other}`)"
+        )),
+    }
+}
+
+fn decode_auth(name: &str, map: &Map<String, Value>) -> Result<DecodedCall, String> {
+    let action = required_string(name, map, "action")?;
+    match action.as_str() {
+        "list" => {
+            reject_unknown(name, map, &["action"])?;
+            Ok(DecodedCall::Auth(AuthOp::List))
+        }
+        "show" => {
+            reject_unknown(name, map, &["action", "name"])?;
+            let profile = required_non_empty_string(name, map, "name")?;
+            Ok(DecodedCall::Auth(AuthOp::Show { name: profile }))
+        }
+        "delete" => {
+            reject_unknown(name, map, &["action", "name"])?;
+            let profile = required_non_empty_string(name, map, "name")?;
+            Ok(DecodedCall::Auth(AuthOp::Delete { name: profile }))
+        }
+        "login" => {
+            reject_unknown(name, map, &["action", "name", "url", "no_navigate"])?;
+            let profile = required_non_empty_string(name, map, "name")?;
+            let url = optional_string(name, map, "url")?;
+            let no_navigate = optional_bool(name, map, "no_navigate")?.unwrap_or(false);
+            Ok(DecodedCall::Auth(AuthOp::Login {
+                name: profile,
+                url,
+                no_navigate,
+            }))
+        }
+        other => Err(format!(
+            "{name}.action must be list, show, login or delete (got `{other}`)"
+        )),
+    }
+}
+
+pub fn validate_state_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "invalid storage state name `{name}`: use 1-128 characters from [A-Za-z0-9._-] with no `..`"
+        ));
+    }
+    Ok(())
+}
+
+pub fn state_file_path(state_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_state_name(name)?;
+    let filename = if name.ends_with(".json") {
+        name.to_string()
+    } else {
+        format!("{name}.json")
+    };
+    Ok(state_dir.join(filename))
+}
+
+pub fn state_summary(json: &Value) -> Result<String, String> {
+    let object = json
+        .as_object()
+        .ok_or_else(|| "storage state must be a JSON object".to_string())?;
+    let empty = Vec::new();
+    let cookies = match object.get("cookies") {
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("storage state `cookies` must be an array".to_string()),
+        None => &empty,
+    };
+    let origins = match object.get("origins") {
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("storage state `origins` must be an array".to_string()),
+        None => &empty,
+    };
+    let mut out = format!(
+        "storage state: {} cookie(s), {} origin(s)\n",
+        cookies.len(),
+        origins.len()
+    );
+    if cookies.is_empty() {
+        out.push_str("cookies: none\n");
+    } else {
+        out.push_str("cookies:\n");
+        for cookie in cookies {
+            let name = cookie.get("name").and_then(Value::as_str).unwrap_or("?");
+            let domain = cookie.get("domain").and_then(Value::as_str).unwrap_or("?");
+            let path = cookie.get("path").and_then(Value::as_str).unwrap_or("/");
+            out.push_str(&format!("  - {name} (domain={domain} path={path})\n"));
+        }
+    }
+    if origins.is_empty() {
+        out.push_str("origins: none\n");
+    } else {
+        out.push_str("origins:\n");
+        for origin in origins {
+            let origin = origin.get("origin").and_then(Value::as_str).unwrap_or("?");
+            out.push_str(&format!("  - {origin}\n"));
+        }
+    }
+    Ok(out)
 }
 
 fn into_action(action: Action) -> Result<DecodedCall, String> {
@@ -738,5 +1011,238 @@ mod tests {
             let err = decode_tool_call(name, &json!({})).unwrap_err();
             assert!(err.to_lowercase().contains("unknown tool"), "{name}: {err}");
         }
+    }
+
+    #[test]
+    fn decode_cookies_validates_action_fields_and_maps_properties() {
+        match decode_tool_call(
+            "browser_cookies",
+            &json!({
+                "action": "set",
+                "name": "sid",
+                "value": "abc",
+                "url": "https://example.com/",
+                "http_only": true,
+                "same_site": "Lax"
+            }),
+        )
+        .unwrap()
+        {
+            DecodedCall::Cookies(CookieOp::Set { cookie }) => {
+                assert_eq!(cookie["name"], "sid");
+                assert_eq!(cookie["value"], "abc");
+                assert_eq!(cookie["url"], "https://example.com/");
+                assert_eq!(cookie["httpOnly"], true);
+                assert_eq!(cookie["sameSite"], "Lax");
+            }
+            other => panic!("unexpected decode: {other:?}"),
+        }
+        assert_eq!(
+            decode_tool_call("browser_cookies", &json!({"action": "get"})).unwrap(),
+            DecodedCall::Cookies(CookieOp::Get)
+        );
+        assert_eq!(
+            decode_tool_call("browser_cookies", &json!({"action": "clear"})).unwrap(),
+            DecodedCall::Cookies(CookieOp::Clear)
+        );
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "n", "value": ""})).is_ok());
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "get", "name": "x"})).is_err());
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "clear", "name": "x"})).is_err());
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "value": "v"})).is_err());
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "n"})).is_err());
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "", "value": "v"})).is_err());
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "set", "name": "n", "value": "v", "same_site": "Bogus"})).is_err());
+        assert!(decode_tool_call("browser_cookies", &json!({"action": "bogus"})).is_err());
+    }
+
+    #[test]
+    fn decode_storage_defaults_to_local_and_requires_key_value_for_set() {
+        assert_eq!(
+            decode_tool_call("browser_storage", &json!({"action": "get"})).unwrap(),
+            DecodedCall::Storage(StorageOp::Get {
+                kind: "local".into(),
+                key: None
+            })
+        );
+        assert_eq!(
+            decode_tool_call(
+                "browser_storage",
+                &json!({"action": "get", "kind": "session", "key": "k"})
+            )
+            .unwrap(),
+            DecodedCall::Storage(StorageOp::Get {
+                kind: "session".into(),
+                key: Some("k".into())
+            })
+        );
+        assert_eq!(
+            decode_tool_call(
+                "browser_storage",
+                &json!({"action": "set", "key": "k", "value": "v"})
+            )
+            .unwrap(),
+            DecodedCall::Storage(StorageOp::Set {
+                kind: "local".into(),
+                key: "k".into(),
+                value: "v".into()
+            })
+        );
+        assert_eq!(
+            decode_tool_call("browser_storage", &json!({"action": "clear", "kind": "session"}))
+                .unwrap(),
+            DecodedCall::Storage(StorageOp::Clear {
+                kind: "session".into()
+            })
+        );
+        assert!(decode_tool_call("browser_storage", &json!({"action": "set", "key": "k"})).is_err());
+        assert!(decode_tool_call("browser_storage", &json!({"action": "set", "value": "v"})).is_err());
+        assert!(decode_tool_call("browser_storage", &json!({"action": "set", "key": "", "value": "v"})).is_err());
+        assert!(decode_tool_call("browser_storage", &json!({"action": "nope"})).is_err());
+        assert!(decode_tool_call("browser_storage", &json!({"action": "get", "kind": "bogus"})).is_err());
+        assert!(decode_tool_call("browser_storage", &json!({"action": "get", "typo": 1})).is_err());
+    }
+
+    #[test]
+    fn decode_storage_state_validates_names_and_actions() {
+        for bad in ["../x", "a/b", "a\\b", "..", ".", "", "x?y", "x y"] {
+            assert!(
+                decode_tool_call(
+                    "browser_storage_state",
+                    &json!({"action": "save", "name": bad})
+                )
+                .is_err(),
+                "`{bad}` must be rejected"
+            );
+        }
+        let long = "a".repeat(129);
+        assert!(decode_tool_call(
+            "browser_storage_state",
+            &json!({"action": "save", "name": long})
+        )
+        .is_err());
+        for good in ["e2e-auth", "a.b_c-1", "x.json"] {
+            assert!(
+                decode_tool_call(
+                    "browser_storage_state",
+                    &json!({"action": "save", "name": good})
+                )
+                .is_ok(),
+                "`{good}` must be accepted"
+            );
+        }
+        assert_eq!(
+            decode_tool_call(
+                "browser_storage_state",
+                &json!({"action": "save", "name": "e2e-auth"})
+            )
+            .unwrap(),
+            DecodedCall::StorageState(StateOp::Save {
+                name: "e2e-auth".into()
+            })
+        );
+        assert_eq!(
+            decode_tool_call(
+                "browser_storage_state",
+                &json!({"action": "load", "name": "a"})
+            )
+            .unwrap(),
+            DecodedCall::StorageState(StateOp::Load { name: "a".into() })
+        );
+        assert_eq!(
+            decode_tool_call(
+                "browser_storage_state",
+                &json!({"action": "show", "name": "a"})
+            )
+            .unwrap(),
+            DecodedCall::StorageState(StateOp::Show { name: "a".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_storage_state", &json!({"action": "list"})).unwrap(),
+            DecodedCall::StorageState(StateOp::List)
+        );
+        assert!(
+            decode_tool_call("browser_storage_state", &json!({"action": "list", "name": "a"}))
+                .is_err()
+        );
+        assert!(decode_tool_call("browser_storage_state", &json!({"action": "save"})).is_err());
+        assert!(decode_tool_call(
+            "browser_storage_state",
+            &json!({"action": "save", "name": "a", "extra": 1})
+        )
+        .is_err());
+        assert!(decode_tool_call("browser_storage_state", &json!({"action": "bogus"})).is_err());
+
+        let dir = std::path::Path::new("/tmp/states");
+        assert_eq!(
+            state_file_path(dir, "e2e-auth").unwrap(),
+            dir.join("e2e-auth.json")
+        );
+        assert_eq!(
+            state_file_path(dir, "x.json").unwrap(),
+            dir.join("x.json")
+        );
+        assert!(state_file_path(dir, "../x").is_err());
+    }
+
+    #[test]
+    fn decode_auth_actions_and_no_password_field() {
+        assert_eq!(
+            decode_tool_call("browser_auth", &json!({"action": "list"})).unwrap(),
+            DecodedCall::Auth(AuthOp::List)
+        );
+        assert_eq!(
+            decode_tool_call("browser_auth", &json!({"action": "show", "name": "p"})).unwrap(),
+            DecodedCall::Auth(AuthOp::Show { name: "p".into() })
+        );
+        assert_eq!(
+            decode_tool_call("browser_auth", &json!({"action": "delete", "name": "p"})).unwrap(),
+            DecodedCall::Auth(AuthOp::Delete { name: "p".into() })
+        );
+        assert_eq!(
+            decode_tool_call(
+                "browser_auth",
+                &json!({"action": "login", "name": "p", "url": "https://x/", "no_navigate": true})
+            )
+            .unwrap(),
+            DecodedCall::Auth(AuthOp::Login {
+                name: "p".into(),
+                url: Some("https://x/".into()),
+                no_navigate: true,
+            })
+        );
+        assert!(decode_tool_call(
+            "browser_auth",
+            &json!({"action": "login", "name": "p", "password": "secret"})
+        )
+        .is_err());
+        assert!(decode_tool_call("browser_auth", &json!({"action": "show"})).is_err());
+        assert!(decode_tool_call("browser_auth", &json!({"action": "delete"})).is_err());
+        assert!(decode_tool_call("browser_auth", &json!({"action": "login"})).is_err());
+        assert!(decode_tool_call("browser_auth", &json!({"action": "list", "name": "p"})).is_err());
+        assert!(decode_tool_call("browser_auth", &json!({"action": "bogus"})).is_err());
+    }
+
+    #[test]
+    fn state_summary_reports_metadata_without_cookie_values() {
+        let state = json!({
+            "cookies": [{
+                "name": "sid",
+                "value": "secret-token",
+                "domain": ".example.com",
+                "path": "/"
+            }],
+            "origins": [{
+                "origin": "https://example.com",
+                "localStorage": [{"name": "token", "value": "hidden-value"}]
+            }]
+        });
+        let text = state_summary(&state).unwrap();
+        assert!(text.contains("sid"), "{text}");
+        assert!(text.contains(".example.com"), "{text}");
+        assert!(text.contains("https://example.com"), "{text}");
+        assert!(!text.contains("secret-token"), "{text}");
+        assert!(!text.contains("hidden-value"), "{text}");
+        assert!(state_summary(&json!([])).is_err());
+        assert!(state_summary(&json!({"cookies": "nope"})).is_err());
     }
 }

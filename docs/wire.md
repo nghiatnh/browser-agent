@@ -101,3 +101,34 @@ p90 ≤ 15 ms (a11y tree walk nằm trong trang nên không thể < 5 ms), còn 
 - Tab không tồn tại: `error:"Tab t9 not found"`.
 - `code` chỉ xuất hiện ở một số lỗi (vd `tab_gone`) — client coi `code` là optional,
   và map lỗi theo nội dung `error` khi thiếu `code`.
+
+## Cookies, storage, state và auth (đo qua proxy, v0.45.0, 2026-12-16)
+
+Các action dưới đây dùng chung vỏ `plugins`/`settings` như mọi request; bảng chỉ ghi
+field riêng. `lifecycle` trong response đã bỏ qua.
+
+| Việc | Request (ngoài `action`, `id`) | Response `data` |
+|---|---|---|
+| cookies_set | `{"cookies":[{"name":"sid","value":"abc","url":"http://127.0.0.1:8910/"}]}` | `{set:true}` |
+| cookies_get | `{}` | `{cookies:[{domain,expires,httpOnly,name,path,secure,session,size,value}]}` |
+| cookies_clear | `{}` | `{cleared:true}` |
+| storage_set | `{"type":"local"\|"session","key":"k","value":"v"}` | `{set:true}` |
+| storage_get (tất cả) | `{"type":"local"\|"session"}` | `{data:{"k":"v"}}` |
+| storage_get (một key) | `{"type":"local"\|"session","key":"k"}` | `{key:"k",value:"v"}` |
+| storage_clear | `{"type":"local"\|"session"}` | `{cleared:true}` |
+| state_save | `{"path":"/abs/states/x.json"}` | `{path:"/abs/states/x.json",saved:true}` |
+| state_load | `{"path":"/abs/states/x.json"}` | `{loaded:true,path:"/abs/states/x.json",skippedOrigins:[]}` |
+| auth_list | `{}` | `{profiles:[{name,url,username}]}` |
+| auth_show | `{"name":"probe-prof"}` | `{profile:{name,url,username,usernameSelector,passwordSelector,submitSelector}}` (không có password) |
+| auth_delete | `{"name":"probe-prof"}` | `{deleted:"probe-prof"}` |
+| auth_login | `{"name":"probe-prof","url":"http://...","noNavigate":true}` (`url` và `noNavigate` optional) | `success:true`; profile thiếu → `success:false,error:"Auth profile 'nope' not found"` |
+
+Ghi chú:
+
+- `storage_set`/`storage_get`/`storage_clear` cần trang thật cùng origin (chạy trên
+  `about:blank` sẽ lỗi `Storage error: Uncaught`).
+- `cookies_get` trả mảng cookie cho toàn bộ context; trên trang chưa có cookie trả `[]`.
+- `auth_save` (chỉ CLI dùng, không expose qua MCP) nhận `name,url,username,password`
+  và trả `{saved:"name"}` — MCP không bao giờ gửi/nhận `password` qua tool args.
+- `auth_login` thành công/false đều dựa trên `success`; lỗi profile thiếu là
+  `Auth profile '<name>' not found`.
