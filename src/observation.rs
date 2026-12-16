@@ -177,6 +177,68 @@ impl Observation {
         out
     }
 
+    pub fn render_mcp_view(
+        &self,
+        view: &[String],
+        delta: &TreeDelta,
+        previous_snapshot: Option<usize>,
+    ) -> String {
+        let label = previous_snapshot
+            .map(|snapshot| format!("snapshot {snapshot}"))
+            .unwrap_or_else(|| "the previous snapshot".to_string());
+        let mut out = String::new();
+        let url_display = if self.url.is_empty() {
+            "?".to_string()
+        } else {
+            compact_url(&self.url)
+        };
+        out.push_str(&format!("URL: {url_display}\n"));
+        if !self.title.is_empty() {
+            out.push_str(&format!("TITLE: {}\n", self.title));
+        }
+        if self.tabs.len() > 1 {
+            out.push_str("TABS:\n");
+            for tab in &self.tabs {
+                let mark = if tab.active { '*' } else { ' ' };
+                out.push_str(&format!(
+                    "  {mark} [{}] {} — {}\n",
+                    tab.id,
+                    tab.title,
+                    compact_url(&tab.url)
+                ));
+            }
+        }
+        if let Some(note) = &self.note {
+            out.push_str(&format!("NOTE: {note}\n"));
+        }
+        if view.is_empty() {
+            out.push_str(
+                "DOM: this page exposes no interactive elements (the accessibility tree is empty); \
+                 use `read` for its text or `eval` for a script.\n",
+            );
+            return out;
+        }
+        match delta {
+            TreeDelta::Unchanged => out.push_str(&format!(
+                "DOM: unchanged since {label}; refs are still valid.\n"
+            )),
+            TreeDelta::Full(lines) => {
+                out.push_str(&format!("DOM ({} lines):\n", lines.len()));
+                for line in lines {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            TreeDelta::Hunk { lines, .. } => {
+                render_changes(&mut out, &label, &self.removed, lines);
+            }
+            TreeDelta::Diff { removed, added } => {
+                render_changes(&mut out, &label, removed, added);
+            }
+        }
+        out
+    }
+
     /// When the daemon sends a full tree but the previous tree still shares
     /// most lines (SPA route change), turn it into a client-side diff so the
     /// model gets only what changed.
@@ -276,6 +338,452 @@ fn render_changes(out: &mut String, step: &str, removed: &[String], added: &[Str
     ));
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeEntry {
+    pub role: String,
+    pub label: String,
+    pub reference: Option<String>,
+}
+
+#[derive(Debug)]
+struct RawNode {
+    role: String,
+    name: Option<String>,
+    tail: String,
+    reference: Option<String>,
+    children: Vec<usize>,
+    parent: Option<usize>,
+}
+
+fn is_text_role(role: &str) -> bool {
+    matches!(role, "StaticText" | "InlineTextBox" | "Text")
+}
+
+fn is_structural_role(role: &str) -> bool {
+    matches!(
+        role,
+        "generic"
+            | "paragraph"
+            | "LabelText"
+            | "form"
+            | "section"
+            | "group"
+            | "list"
+            | "listitem"
+            | "strong"
+            | "emphasis"
+            | "main"
+            | "region"
+            | "banner"
+            | "contentinfo"
+            | "complementary"
+            | "navigation"
+            | "article"
+            | "cell"
+            | "row"
+            | "rowgroup"
+            | "table"
+            | "columnheader"
+            | "separator"
+            | "status"
+            | "blank"
+            | "none"
+            | "superscript"
+    )
+}
+
+fn parse_quoted(input: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some((out, idx + ch.len_utf8()));
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_raw_node_line(line: &str) -> Option<(usize, String, Option<String>, String)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let body = line.trim_start().strip_prefix("- ")?;
+    if body.is_empty() {
+        return None;
+    }
+    let role_end = body
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '"' | '[' | '@' | ':'))
+        .map(|(idx, _)| idx)
+        .unwrap_or(body.len());
+    if role_end == 0 {
+        return None;
+    }
+    let role = body[..role_end].to_string();
+    let after = &body[role_end..];
+    let (name, rest) = if let Some(after_ws) = after.strip_prefix(' ') {
+        if let Some(quoted) = after_ws.strip_prefix('"') {
+            if let Some((parsed, consumed)) = parse_quoted(quoted) {
+                (Some(parsed), &after_ws[1 + consumed..])
+            } else {
+                (None, after.trim_start())
+            }
+        } else {
+            (None, after_ws)
+        }
+    } else {
+        (None, after)
+    };
+    Some((indent, role, name, rest.trim().to_string()))
+}
+
+fn parse_raw_tree(raw: &[String]) -> (Vec<RawNode>, Vec<usize>) {
+    let mut nodes: Vec<RawNode> = Vec::new();
+    let mut roots = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for line in raw {
+        let Some((indent, role, name, tail)) = parse_raw_node_line(line) else {
+            continue;
+        };
+        let reference = first_ref(line);
+        let idx = nodes.len();
+        while stack.last().is_some_and(|(level, _)| *level >= indent) {
+            stack.pop();
+        }
+        let parent = stack.last().copied().map(|(_, parent)| parent);
+        nodes.push(RawNode {
+            role,
+            name,
+            tail,
+            reference,
+            children: Vec::new(),
+            parent,
+        });
+        if let Some(parent) = parent {
+            nodes[parent].children.push(idx);
+        } else {
+            roots.push(idx);
+        }
+        stack.push((indent, idx));
+    }
+    (nodes, roots)
+}
+
+fn collect_single_text(
+    nodes: &[RawNode],
+    idx: usize,
+    found: &mut Vec<(usize, String)>,
+    has_reference: &mut bool,
+) {
+    let node = &nodes[idx];
+    if is_text_role(&node.role) {
+        if let Some(name) = &node.name {
+            if !name.trim().is_empty() {
+                found.push((idx, name.clone()));
+            }
+        }
+        return;
+    }
+    if node.reference.is_some() {
+        *has_reference = true;
+        return;
+    }
+    for &child in &node.children {
+        collect_single_text(nodes, child, found, has_reference);
+    }
+}
+
+fn has_ref_descendant(nodes: &[RawNode], idx: usize) -> bool {
+    nodes[idx]
+        .children
+        .iter()
+        .any(|&child| nodes[child].reference.is_some() || has_ref_descendant(nodes, child))
+}
+
+fn is_text_control_role(role: &str) -> bool {
+    matches!(role, "combobox" | "textbox" | "searchbox" | "spinbutton")
+}
+
+fn clean_label(text: &str) -> Option<String> {
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!trimmed.is_empty() && trimmed.chars().count() <= 80).then_some(trimmed)
+}
+
+/// Some controls (for example Ant Design's combobox with a placeholder
+/// overlay) have no accessible name, but the label is a StaticText sibling of
+/// a wrapper a few levels up. Borrow that label so the model does not need a
+/// script to discover what the field is.
+fn synthetic_control_labels(nodes: &[RawNode]) -> std::collections::HashMap<usize, String> {
+    let mut labels = std::collections::HashMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.reference.is_none()
+            || node
+                .name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+            || !is_text_control_role(&node.role)
+        {
+            continue;
+        }
+        let mut current = idx;
+        for _ in 0..6 {
+            let Some(parent) = nodes[current].parent else {
+                break;
+            };
+            let parent_node = &nodes[parent];
+            if parent_node
+                .name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+            {
+                break;
+            }
+            let mut found = Vec::new();
+            let mut other_ref = false;
+            for &sibling in &parent_node.children {
+                if sibling == current {
+                    continue;
+                }
+                let sibling_node = &nodes[sibling];
+                if is_text_role(&sibling_node.role) {
+                    if let Some(label) = sibling_node.name.as_deref().and_then(clean_label) {
+                        found.push(label);
+                    }
+                } else if sibling_node.reference.is_some() || has_ref_descendant(nodes, sibling) {
+                    other_ref = true;
+                } else if is_structural_role(&sibling_node.role) {
+                    let mut texts = Vec::new();
+                    let mut has_ref = false;
+                    collect_single_text(nodes, sibling, &mut texts, &mut has_ref);
+                    if has_ref {
+                        other_ref = true;
+                    } else {
+                        for (_, text) in texts {
+                            if let Some(label) = clean_label(&text) {
+                                found.push(label);
+                            }
+                        }
+                    }
+                }
+            }
+            if other_ref || found.len() > 1 {
+                break;
+            }
+            if let Some(label) = found.into_iter().next() {
+                labels.insert(idx, label);
+                break;
+            }
+            if !is_structural_role(&parent_node.role) {
+                break;
+            }
+            current = parent;
+        }
+    }
+    labels
+}
+
+fn effective_label(nodes: &[RawNode], idx: usize) -> (Option<String>, Option<usize>) {
+    let node = &nodes[idx];
+    if let Some(name) = &node.name {
+        if !name.trim().is_empty() {
+            return (Some(name.clone()), None);
+        }
+    }
+    if node.reference.is_none() {
+        return (None, None);
+    }
+    // A clickable generic often has its visible label in a StaticText child in
+    // non-interactive snapshots. Merge that text into the ref's line so the
+    // model sees one named element and stale-ref recovery can find it again.
+    for &child in &node.children {
+        let candidate = &nodes[child];
+        if is_text_role(&candidate.role) {
+            if let Some(name) = &candidate.name {
+                if !name.trim().is_empty() {
+                    return (Some(name.clone()), Some(child));
+                }
+            }
+        } else if is_structural_role(&candidate.role)
+            && candidate.reference.is_none()
+            && candidate
+                .name
+                .as_deref()
+                .is_none_or(|name| name.trim().is_empty())
+        {
+            let mut found = Vec::new();
+            let mut has_reference = false;
+            collect_single_text(nodes, child, &mut found, &mut has_reference);
+            if !has_reference && found.len() == 1 {
+                return (Some(found[0].1.clone()), Some(child));
+            }
+        }
+    }
+    (None, None)
+}
+
+fn quote_label(label: &str) -> String {
+    let escaped = label
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "");
+    format!("\"{escaped}\"")
+}
+
+fn emit_view_line(
+    nodes: &[RawNode],
+    idx: usize,
+    depth: usize,
+    out: &mut Vec<String>,
+    parent_label: Option<&str>,
+    ref_labels: &std::collections::HashSet<String>,
+    synthetic: &std::collections::HashMap<usize, String>,
+) {
+    let node = &nodes[idx];
+    if node.role == "ListMarker" {
+        return;
+    }
+    if is_text_role(&node.role) {
+        let text = node.name.as_deref().unwrap_or("").trim();
+        if text.is_empty() {
+            return;
+        }
+        let lower = text.to_lowercase();
+        if ref_labels.contains(&lower) {
+            return;
+        }
+        if let Some(parent) = parent_label {
+            if parent.to_lowercase().contains(&lower) {
+                return;
+            }
+        }
+        out.push(format!("{}- {}", "  ".repeat(depth), text));
+        return;
+    }
+    let has_name = node
+        .name
+        .as_deref()
+        .is_some_and(|name| !name.trim().is_empty());
+    if is_structural_role(&node.role) && node.reference.is_none() && !has_name {
+        for &child in &node.children {
+            emit_view_line(
+                nodes,
+                child,
+                depth,
+                out,
+                parent_label,
+                ref_labels,
+                synthetic,
+            );
+        }
+        return;
+    }
+    let (mut label, consumed) = effective_label(nodes, idx);
+    if label.as_deref().is_none_or(|text| text.trim().is_empty()) {
+        label = synthetic.get(&idx).cloned();
+    }
+    let label = label.filter(|text| !text.trim().is_empty());
+    let is_unnamed_wrapper = node.role == "generic"
+        && node.reference.is_some()
+        && label.is_none()
+        && has_ref_descendant(nodes, idx);
+    if is_unnamed_wrapper {
+        for &child in &node.children {
+            emit_view_line(
+                nodes,
+                child,
+                depth,
+                out,
+                parent_label,
+                ref_labels,
+                synthetic,
+            );
+        }
+        return;
+    }
+    let mut line = format!("- {}", node.role);
+    if let Some(label) = &label {
+        line.push(' ');
+        line.push_str(&quote_label(label));
+    }
+    if !node.tail.is_empty() {
+        line.push(' ');
+        line.push_str(&node.tail);
+    }
+    let line = compact_tree_line(&line);
+    out.push(format!("{}{}", "  ".repeat(depth), line));
+    for &child in &node.children {
+        if consumed == Some(child) {
+            continue;
+        }
+        emit_view_line(
+            nodes,
+            child,
+            depth + 1,
+            out,
+            label.as_deref(),
+            ref_labels,
+            synthetic,
+        );
+    }
+}
+
+/// Compact a daemon accessibility tree for the model while keeping visible
+/// text (loading/status/result text) and named refs. Structural wrappers and
+/// duplicate text children are removed; a ref whose label lives in a
+/// StaticText child gets that label back.
+pub(crate) fn compact_tree(raw: &[String]) -> Vec<String> {
+    let (nodes, roots) = parse_raw_tree(raw);
+    let synthetic = synthetic_control_labels(&nodes);
+    let mut ref_labels: std::collections::HashSet<String> = nodes
+        .iter()
+        .filter(|node| node.reference.is_some())
+        .filter_map(|node| node.name.as_deref())
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    for label in synthetic.values() {
+        ref_labels.insert(label.to_lowercase());
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        emit_view_line(&nodes, root, 0, &mut out, None, &ref_labels, &synthetic);
+    }
+    out
+}
+
+pub(crate) fn tree_entries(raw: &[String]) -> Vec<TreeEntry> {
+    let (nodes, _) = parse_raw_tree(raw);
+    let synthetic = synthetic_control_labels(&nodes);
+    let mut entries = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        let Some(reference) = node.reference.clone() else {
+            continue;
+        };
+        let label = effective_label(&nodes, idx)
+            .0
+            .or_else(|| synthetic.get(&idx).cloned())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        entries.push(TreeEntry {
+            role: node.role.clone(),
+            label,
+            reference: Some(reference),
+        });
+    }
+    entries
+}
+
 /// Shorten daemon tree lines for the model without losing refs or meaning:
 /// generic roles lose their redundant role word, and the noisy
 /// `clickable [cursor:pointer, onclick]` suffix becomes a single `click`.
@@ -352,7 +860,7 @@ fn compact_tree_line(line: &str) -> String {
 /// Line-level LCS diff. Returns the removed lines (old order) and added lines
 /// (new order). Huge inputs only trim the common prefix/suffix so a giant page
 /// can never make the step loop quadratic.
-fn line_diff(previous: &[String], next: &[String]) -> (Vec<String>, Vec<String>) {
+pub(crate) fn line_diff(previous: &[String], next: &[String]) -> (Vec<String>, Vec<String>) {
     let mut prefix = 0;
     while prefix < previous.len() && prefix < next.len() && previous[prefix] == next[prefix] {
         prefix += 1;
@@ -952,6 +1460,87 @@ mod tests {
     }
 
     #[test]
+    fn compact_tree_keeps_visible_text_and_names_generic_refs() {
+        let raw = vec![
+            "- generic".to_string(),
+            "  - generic [ref=e15] clickable [cursor:pointer, onclick]".to_string(),
+            "    - StaticText \"Analysis\"".to_string(),
+            "  - button \"Close\" [ref=e47]".to_string(),
+            "    - StaticText \"Close\"".to_string(),
+            "  - StaticText \"Loading catalog...\"".to_string(),
+            "  - list".to_string(),
+            "    - listitem [level=1]".to_string(),
+            "      - ListMarker \"• \"".to_string(),
+            "      - StaticText \"Northwind Atlas\"".to_string(),
+        ];
+        let view = compact_tree(&raw);
+        assert_eq!(
+            view,
+            vec![
+                "- \"Analysis\" @e15 click",
+                "- button \"Close\" @e47",
+                "- Loading catalog...",
+                "- Northwind Atlas",
+            ]
+        );
+    }
+
+    #[test]
+    fn compact_tree_names_an_unnamed_control_from_its_container_label() {
+        let raw = vec![
+            "- generic".to_string(),
+            "  - generic".to_string(),
+            "    - generic [ref=e156] clickable [onclick]".to_string(),
+            "      - generic [ref=e161] clickable [cursor:pointer]".to_string(),
+            "        - generic [ref=e162] clickable [onclick]".to_string(),
+            "          - combobox [expanded=false, ref=e243] hint=\"id:rc_select_8\"".to_string(),
+            "    - StaticText \"Add genes\"".to_string(),
+            "  - button [ref=e150]".to_string(),
+        ];
+        let view = compact_tree(&raw);
+        assert_eq!(
+            view,
+            vec![
+                "- combobox \"Add genes\" @e243 [expanded=false] hint=\"id:rc_select_8\"",
+                "- button @e150",
+            ]
+        );
+        let entries = tree_entries(&raw);
+        assert!(
+            entries.iter().any(|entry| {
+                entry.reference.as_deref() == Some("e243") && entry.label == "Add genes"
+            }),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
+    fn tree_entries_resolve_generic_ref_label_from_child_text() {
+        let raw = vec![
+            "  - generic [ref=e15] clickable [cursor:pointer, onclick]".to_string(),
+            "    - StaticText \"Analysis\"".to_string(),
+            "  - button \"Close\" [ref=e47]".to_string(),
+        ];
+        let entries = tree_entries(&raw);
+        assert!(
+            entries.iter().any(|entry| {
+                entry.reference.as_deref() == Some("e15")
+                    && entry.role == "generic"
+                    && entry.label == "Analysis"
+            }),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|entry| {
+                entry.reference.as_deref() == Some("e47")
+                    && entry.role == "button"
+                    && entry.label == "Close"
+            }),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
     fn compact_tree_line_drops_noise_but_keeps_refs_and_clickability() {
         assert_eq!(
             compact_tree_line(
@@ -1027,6 +1616,26 @@ mod tests {
         assert!(text.contains("- link \"New\" @e5"), "{text}");
         assert!(text.contains("from snapshot 2 are still valid"), "{text}");
         assert!(!text.contains("step 2"), "{text}");
+    }
+
+    #[test]
+    fn mcp_view_renders_compacted_lines_and_diff() {
+        let mut obs = obs_with(TreeDelta::Full(vec![]), vec![]);
+        let view = vec!["- \"Analysis\" @e15 click".to_string()];
+        obs.url = "https://example.com/".to_string();
+        let text = obs.render_mcp_view(&view, &TreeDelta::Full(view.clone()), Some(1));
+        assert!(text.contains("- \"Analysis\" @e15 click"), "{text}");
+        let text = obs.render_mcp_view(
+            &view,
+            &TreeDelta::Diff {
+                removed: vec![],
+                added: vec!["- Loading catalog...".to_string()],
+            },
+            Some(2),
+        );
+        assert!(text.contains("DOM CHANGE since snapshot 2"), "{text}");
+        assert!(text.contains("added:\n- Loading catalog..."), "{text}");
+        assert!(text.contains("from snapshot 2 are still valid"), "{text}");
     }
 
     #[test]

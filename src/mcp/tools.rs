@@ -384,8 +384,16 @@ pub fn decode_tool_call(name: &str, args: &Value) -> Result<DecodedCall, String>
             )?;
             let selector = optional_string(name, map, "selector")?;
             let state = optional_string(name, map, "state")?;
-            let text = optional_string(name, map, "text")?;
-            let text_gone = optional_string(name, map, "text_gone")?;
+            let mut text = optional_string(name, map, "text")?;
+            let text_gone = match map.get("text_gone") {
+                None => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(Value::Bool(true)) => Some(text.take().ok_or_else(|| {
+                    format!("{name}.text_gone=true needs {name}.text to wait until it disappears")
+                })?),
+                Some(Value::Bool(false)) => None,
+                Some(_) => return Err(format!("{name}.text_gone must be a string")),
+            };
             let url = optional_string(name, map, "url")?;
             let script = optional_string(name, map, "script")?;
             let timeout_ms = optional_u64(name, map, "timeout_ms")?;
@@ -1018,6 +1026,36 @@ mod tests {
             &json!({"text": "a", "timeout_ms": 5000})
         )
         .is_ok());
+        let decoded = decode_tool_call(
+            "browser_wait_for",
+            &json!({"text": "Loading", "text_gone": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded,
+            DecodedCall::Action(Action::WaitFor {
+                selector: None,
+                state: None,
+                text: None,
+                text_gone: Some("Loading".to_string()),
+                url: None,
+                script: None,
+                timeout_ms: None,
+            })
+        );
+        let decoded = decode_tool_call(
+            "browser_wait_for",
+            &json!({"text": "Loading", "text_gone": false}),
+        )
+        .unwrap();
+        assert!(matches!(
+            decoded,
+            DecodedCall::Action(Action::WaitFor {
+                text: Some(ref t),
+                text_gone: None,
+                ..
+            }) if t == "Loading"
+        ));
     }
 
     #[test]

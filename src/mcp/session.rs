@@ -15,7 +15,7 @@ use crate::mcp::tools::{
     decode_tool_call, state_file_path, state_summary, AuthOp, CookieOp, DecodedCall, StateOp,
     StorageOp, ToolExecutor, ToolOutcome,
 };
-use crate::observation::format_tabs;
+use crate::observation::{compact_tree, format_tabs, line_diff, TreeDelta};
 
 pub struct McpSession {
     pub(crate) cfg: McpConfig,
@@ -24,6 +24,7 @@ pub struct McpSession {
     pub(crate) driver: Option<BrowserDriver>,
     pub(crate) snapshot_count: usize,
     pub(crate) screenshot_count: usize,
+    pub(crate) view: Vec<String>,
 }
 
 impl McpSession {
@@ -35,6 +36,7 @@ impl McpSession {
             driver: None,
             snapshot_count: 0,
             screenshot_count: 0,
+            view: Vec::new(),
         }
     }
 
@@ -65,6 +67,7 @@ impl McpSession {
                     return Err(err);
                 }
             };
+            driver.set_include_static_text(true);
             if let Some(path) = &storage_state {
                 let reply = match driver
                     .raw_call("state_load", json!({ "path": path.to_string_lossy() }))
@@ -102,26 +105,45 @@ impl McpSession {
         self.driver = None;
         self.lock = None;
         self.snapshot_count = 0;
+        self.view.clear();
     }
 
-    fn previous_snapshot(&self, force_full: bool) -> Option<usize> {
-        (!force_full && self.snapshot_count > 0).then_some(self.snapshot_count)
-    }
-
-    async fn observe_text(&mut self, force_full: bool) -> Result<String> {
+    async fn observe_text(
+        &mut self,
+        force_daemon_full: bool,
+        force_view_full: bool,
+    ) -> Result<String> {
         let observation = {
             let driver = self.ensure_driver().await?;
-            driver.observe(force_full).await?
+            driver.observe(force_daemon_full).await?
         };
-        let previous = self.previous_snapshot(force_full);
-        let text = observation.render_for_mcp(previous);
+        let previous = (self.snapshot_count > 0).then_some(self.snapshot_count);
+        let view = compact_tree(&observation.tree);
+        let delta = if force_view_full || self.view.is_empty() {
+            TreeDelta::Full(view.clone())
+        } else if view == self.view {
+            TreeDelta::Unchanged
+        } else {
+            let (removed, added) = line_diff(&self.view, &view);
+            if removed.is_empty() && added.is_empty() {
+                TreeDelta::Unchanged
+            } else if removed.len() + added.len() < view.len() {
+                TreeDelta::Diff { removed, added }
+            } else {
+                TreeDelta::Full(view.clone())
+            }
+        };
+        let text = observation.render_mcp_view(&view, &delta, previous);
+        self.view = view;
         self.snapshot_count += 1;
         Ok(text)
     }
 
     async fn execute(&mut self, call: DecodedCall) -> Result<ToolOutcome> {
         match call {
-            DecodedCall::Snapshot { full } => Ok(ToolOutcome::text(self.observe_text(full).await?)),
+            DecodedCall::Snapshot { full } => {
+                Ok(ToolOutcome::text(self.observe_text(full, full).await?))
+            }
             DecodedCall::TabsList => {
                 let driver = self.ensure_driver().await?;
                 let reply = driver.raw_call("tab_list", json!({})).await?;
@@ -155,6 +177,17 @@ impl McpSession {
                     driver.act(&action).await?
                 };
                 if outcome.failed {
+                    let silent_failure =
+                        matches!(action, Action::Read { .. } | Action::Eval { .. });
+                    if !silent_failure {
+                        let force_full = outcome.url_changed || outcome.tab_changed;
+                        if let Ok(observation) = self.observe_text(force_full, false).await {
+                            return Ok(ToolOutcome::error(format!(
+                                "{}\n\n{}",
+                                outcome.detail, observation
+                            )));
+                        }
+                    }
                     return Ok(ToolOutcome::error(outcome.detail));
                 }
                 match action {
@@ -163,7 +196,7 @@ impl McpSession {
                     }
                     _ => {
                         let force_full = outcome.url_changed || outcome.tab_changed;
-                        let observation = self.observe_text(force_full).await?;
+                        let observation = self.observe_text(force_full, false).await?;
                         Ok(ToolOutcome::text(format!(
                             "{}\n\n{}",
                             outcome.detail, observation

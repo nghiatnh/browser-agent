@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SPA Fixture</title>
+</head>
+<body>
+  <h1>SPA fixture</h1>
+  <p>Section one</p>
+  <p>Section two</p>
+  <p>Section three</p>
+  <p>Section four</p>
+  <p>Section five</p>
+  <p>Section six</p>
+  <p>Section seven</p>
+  <p>Section eight</p>
+  <button id="go" onclick="history.pushState({}, '', '?tab=next'); document.getElementById('out').textContent='Updated'; document.getElementById('go').disabled=true;">Go</button>
+  <p id="out">Ready</p>
+</body>
+</html>

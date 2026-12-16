@@ -411,7 +411,11 @@ fn mcp_core_browser_tools_work_on_fixtures() {
     let async_url = env.server.url("/async.html");
     let nav = mcp.ok("browser_navigate", json!({"url": async_url}));
     let load = find_ref_in_text(&nav, "load products");
-    mcp.ok("browser_click", json!({"ref": load}));
+    let click = mcp.ok("browser_click", json!({"ref": load}));
+    assert!(
+        click.contains("Loading catalog...") || click.contains("Catalog loaded"),
+        "an action observation must include visible status text: {click}"
+    );
     let waited = mcp.ok(
         "browser_wait_for",
         json!({"text": "Catalog loaded", "timeout_ms": 5000}),
@@ -420,10 +424,36 @@ fn mcp_core_browser_tools_work_on_fixtures() {
         waited.contains("wait_for") && waited.contains("ok"),
         "{waited}"
     );
+    assert!(
+        waited.contains("Catalog loaded") && waited.contains("Northwind Atlas"),
+        "wait_for observation must include the loaded text: {waited}"
+    );
     let catalog = mcp.ok("browser_read", json!({}));
     assert!(
         catalog.contains("Northwind Atlas"),
         "wait_for must wait for the async catalog to load: {catalog}"
+    );
+
+    let reports_url = env.server.url("/reports.html");
+    let nav = mcp.ok("browser_navigate", json!({"url": reports_url}));
+    assert!(
+        nav.contains("Fetching report...") || nav.contains("Report ready"),
+        "navigate observation must include visible status text: {nav}"
+    );
+
+    let eval_script = "const __mcpRepeat = 41; __mcpRepeat + 1";
+    let first = mcp.ok("browser_eval", json!({"script": eval_script}));
+    assert!(first.contains("42"), "{first}");
+    let second = mcp.ok("browser_eval", json!({"script": eval_script}));
+    assert!(
+        second.contains("42"),
+        "repeated eval with top-level const must be in a fresh scope: {second}"
+    );
+
+    let err = mcp.err("browser_click", json!({"ref": "@e999999"}));
+    assert!(
+        err.contains("URL:") && err.contains("DOM"),
+        "failed action errors must include a fresh observation: {err}"
     );
 
     let (text, is_error, content) = mcp.tool("browser_take_screenshot", json!({}));
@@ -439,7 +469,61 @@ fn mcp_core_browser_tools_work_on_fixtures() {
     );
 
     let title = mcp.ok("browser_eval", json!({"script": "document.title"}));
-    assert!(title.contains("Async Catalog"), "{title}");
+    assert!(title.contains("Weekly Report"), "{title}");
+    mcp.finish();
+}
+
+#[test]
+#[ignore = "needs BROWSER_AGENT_E2E=1 and a real agent-browser binary"]
+fn mcp_read_returns_visible_text_only() {
+    let env = TestEnv::new();
+    let mut mcp = env.spawn_mcp(&[]);
+    mcp.initialize();
+    let url = env.server.url("/hidden.html");
+    mcp.ok("browser_navigate", json!({"url": url}));
+    let read = mcp.ok("browser_read", json!({}));
+    assert!(read.contains("Visible heading"), "{read}");
+    assert!(read.contains("Visible paragraph"), "{read}");
+    assert!(!read.contains("Display none secret"), "{read}");
+    assert!(!read.contains("Opacity zero secret"), "{read}");
+    assert!(!read.contains("Collapsed tooltip secret"), "{read}");
+    mcp.finish();
+}
+
+#[test]
+#[ignore = "needs BROWSER_AGENT_E2E=1 and a real agent-browser binary"]
+fn mcp_waits_for_short_ui_transition_after_click() {
+    let env = TestEnv::new();
+    let mut mcp = env.spawn_mcp(&[]);
+    mcp.initialize();
+    let url = env.server.url("/settle.html");
+    let nav = mcp.ok("browser_navigate", json!({"url": url}));
+    assert!(nav.contains("Settle fixture"), "{nav}");
+    let go = find_ref_in_text(&nav, "Go");
+    let click = mcp.ok("browser_click", json!({"ref": go}));
+    assert!(
+        click.contains("Finished") && !click.contains("Working..."),
+        "click observation must settle past the short transition: {click}"
+    );
+    mcp.finish();
+}
+
+#[test]
+#[ignore = "needs BROWSER_AGENT_E2E=1 and a real agent-browser binary"]
+fn mcp_spa_state_change_returns_a_diff_not_a_full_tree() {
+    let env = TestEnv::new();
+    let mut mcp = env.spawn_mcp(&[]);
+    mcp.initialize();
+    let url = env.server.url("/spa.html");
+    let nav = mcp.ok("browser_navigate", json!({"url": url}));
+    let go = find_ref_in_text(&nav, "Go");
+    let click = mcp.ok("browser_click", json!({"ref": go}));
+    assert!(
+        click.contains("DOM CHANGE since snapshot 1")
+            && click.contains("Updated")
+            && !click.contains("DOM ("),
+        "a URL change that keeps most of the tree should be a diff: {click}"
+    );
     mcp.finish();
 }
 

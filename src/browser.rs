@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::json;
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use crate::agent::{Driver, Outcome};
@@ -11,7 +11,7 @@ use crate::config::{BrowserConfig, Config};
 use crate::daemon::{DaemonClient, DaemonReply};
 use crate::eyes::Eyes;
 use crate::llm::Action;
-use crate::observation::{first_ref, Observation, TabInfo};
+use crate::observation::{Observation, TabInfo};
 
 /// What `read` puts into one prompt before the rest is cut off.
 const READ_CHARS: usize = 8000;
@@ -36,6 +36,8 @@ pub struct BrowserDriver {
     /// URL of the last observation, to notice a click that navigated.
     last_url: Option<String>,
     screenshot_dir: std::path::PathBuf,
+    /// MCP snapshots include visible text; the CLI keeps the interactive tree.
+    include_static_text: bool,
 }
 
 impl BrowserDriver {
@@ -61,9 +63,14 @@ impl BrowserDriver {
             look_step: None,
             last_url: None,
             screenshot_dir: cfg.screenshot_dir.clone(),
+            include_static_text: false,
         };
         driver.reset_session().await?;
         Ok(driver)
+    }
+
+    pub fn set_include_static_text(&mut self, enabled: bool) {
+        self.include_static_text = enabled;
     }
 
     /// Raw daemon request with the same reconnect rules as browser actions.
@@ -194,7 +201,7 @@ impl BrowserDriver {
         let reply = self
             .call(
                 "snapshot",
-                json!({ "interactive": true, "delta": !force_full }),
+                snapshot_params(self.include_static_text, force_full),
             )
             .await
             .context("snapshot request")?;
@@ -402,6 +409,57 @@ impl BrowserDriver {
         }
     }
 
+    /// After a mutation, wait for the page's accessibility tree to stop
+    /// changing for a short quiet period before returning the observation.
+    /// This avoids handing the model a half-rendered SPA or a dialog that has
+    /// not appeared yet, without waiting for fixed sleeps.
+    async fn settle_after_action(&mut self, action: &Action) {
+        let (quiet, max_wait, skip_if_unchanged) = match action {
+            Action::Navigate { .. } | Action::Back => (
+                Duration::from_millis(300),
+                Duration::from_millis(2000),
+                false,
+            ),
+            Action::Click { .. } | Action::Select { .. } | Action::Press { .. } => (
+                Duration::from_millis(200),
+                Duration::from_millis(1500),
+                false,
+            ),
+            Action::Fill { .. } | Action::TypeText { .. } | Action::Scroll { .. } => {
+                (Duration::from_millis(100), Duration::from_millis(500), true)
+            }
+            _ => return,
+        };
+        let started = Instant::now();
+        let previous_tree = skip_if_unchanged.then(|| self.tree.join("\n"));
+        let mut last_sig: Option<String> = None;
+        let mut last_change = started;
+        loop {
+            let reply = self
+                .call("snapshot", snapshot_params(self.include_static_text, true))
+                .await;
+            let Some(sig) = reply
+                .ok()
+                .filter(|reply| reply.success)
+                .and_then(|reply| full_snapshot_tree(reply.data()))
+            else {
+                return;
+            };
+            let sig = sig.trim_end().to_string();
+            if previous_tree.as_deref() == Some(sig.as_str()) {
+                return;
+            }
+            if last_sig.as_deref() != Some(sig.as_str()) {
+                last_sig = Some(sig);
+                last_change = Instant::now();
+            }
+            if last_change.elapsed() >= quiet || started.elapsed() >= max_wait {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+
     /// The daemon sometimes cannot recover a replaced element by its stored
     /// role and name (for example a popup or a combobox re-rendered between
     /// snapshot and click). Take one fresh non-delta snapshot, find the unique
@@ -419,37 +477,16 @@ impl BrowserDriver {
         if !old_selector.starts_with('@') {
             return None;
         }
-        let (role, target_name) = parse_stale_locator(&reply.error_text())?;
         let fresh = self
-            .call("snapshot", json!({ "interactive": true }))
+            .call("snapshot", snapshot_params(self.include_static_text, true))
             .await
             .ok()?;
         if !fresh.success {
             return None;
         }
         let tree = full_snapshot_tree(fresh.data())?;
-        let matching: Vec<String> = tree
-            .lines()
-            .filter_map(|line| {
-                let (line_role, line_name) = line_role_and_name(line)?;
-                if line_role.eq_ignore_ascii_case(&role)
-                    && normalize_target_name(&line_name) == target_name
-                {
-                    first_ref(line)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let unique: Vec<&String> = matching
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-        let new_ref = match unique.as_slice() {
-            [one] => (*one).clone(),
-            _ => return None,
-        };
+        let new_ref = find_replacement_ref(&tree, &self.tree, old_selector, &reply.error_text())?;
+        let (role, target_name) = parse_stale_locator(&reply.error_text())?;
         let mut retry = params.clone();
         retry["selector"] = json!(format!("@{new_ref}"));
         info!(
@@ -476,6 +513,12 @@ fn short_label(text: &str) -> String {
 
 fn js_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Evaluate each model script in a fresh function scope so top-level `const`
+/// and `let` declarations do not collide across calls.
+fn fresh_eval_script(script: &str) -> String {
+    format!("(function(){{ return eval({}); }})()", js_string(script))
 }
 
 /// JS that resolves after the given text disappears (or at timeout).
@@ -625,6 +668,10 @@ impl Driver for BrowserDriver {
             }
         }
 
+        if !outcome.failed {
+            self.settle_after_action(action).await;
+        }
+
         if matches!(
             action,
             Action::TabNew { .. } | Action::TabSwitch { .. } | Action::TabClose { .. }
@@ -705,6 +752,14 @@ impl Driver for BrowserDriver {
     }
 }
 
+fn snapshot_params(include_static_text: bool, force_full: bool) -> Value {
+    if include_static_text {
+        json!({ "interactive": false, "compact": true, "delta": !force_full })
+    } else {
+        json!({ "interactive": true, "delta": !force_full })
+    }
+}
+
 /// Whether a successful action could have changed the URL without a tab change.
 fn may_navigate(action: &Action) -> bool {
     match action {
@@ -729,17 +784,65 @@ fn action_hint(action: &Action) -> &'static str {
 /// Parse the daemon error raised when its stale-ref fallback cannot find a
 /// replacement: `Could not locate element with role=button name=Close`.
 fn parse_stale_locator(error: &str) -> Option<(String, String)> {
-    let (_, rest) = error.split_once("Could not locate element with role=")?;
+    let rest = if let Some((_, rest)) = error.split_once("Could not locate element with role=") {
+        rest
+    } else if let Some((_, rest)) = error.split_once("Stale ref for role=") {
+        rest.split_once(" cannot be recovered")
+            .map(|(before, _)| before)
+            .unwrap_or(rest)
+    } else {
+        return None;
+    };
     let (role, rest) = rest.split_once(" name=")?;
     let role = role.trim();
-    let name = normalize_target_name(rest);
-    if role.is_empty() || name.is_empty() {
+    if role.is_empty() {
         return None;
     }
-    Some((role.to_string(), name))
+    // A generic element can have no accessible name; recovery resolves it
+    // from the ref in the previous snapshot instead.
+    Some((role.to_string(), normalize_target_name(rest)))
+}
+
+fn find_replacement_ref(
+    fresh_tree: &str,
+    previous_tree: &[String],
+    old_ref: &str,
+    error: &str,
+) -> Option<String> {
+    let (role, name) = parse_stale_locator(error)?;
+    let fresh_lines: Vec<String> = fresh_tree.lines().map(str::to_string).collect();
+    let fresh_entries = crate::observation::tree_entries(&fresh_lines);
+    let (target_role, target_name) = if name.is_empty() {
+        let old_bare = old_ref.trim_start_matches('@');
+        let previous_entries = crate::observation::tree_entries(previous_tree);
+        let entry = previous_entries
+            .iter()
+            .find(|entry| entry.reference.as_deref() == Some(old_bare))?;
+        let label = entry.label.trim();
+        if label.is_empty() {
+            return None;
+        }
+        (entry.role.clone(), normalize_target_name(label))
+    } else {
+        (role, name)
+    };
+    let matching: std::collections::HashSet<String> = fresh_entries
+        .iter()
+        .filter(|entry| {
+            entry.role.eq_ignore_ascii_case(&target_role)
+                && normalize_target_name(&entry.label) == target_name
+        })
+        .filter_map(|entry| entry.reference.clone())
+        .collect();
+    if matching.len() == 1 {
+        matching.into_iter().next()
+    } else {
+        None
+    }
 }
 
 /// Role and accessible name from one daemon tree line, before compaction.
+#[cfg(test)]
 fn line_role_and_name(line: &str) -> Option<(&str, String)> {
     let body = line.trim_start().strip_prefix("- ")?;
     let role_end = body
@@ -834,10 +937,44 @@ fn scroll(delta_y: f64) -> (&'static str, u64) {
     (direction, amount.max(1))
 }
 
-fn read_script(selector: &str) -> String {
-    let quoted = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
+/// Visible text only: daemon `read` returns textContent, which includes
+/// display:none / opacity:0 / zero-size tooltip and dropdown copies of the
+/// page. Walk the rendered box tree and skip elements the user cannot see.
+fn visible_text_script(selector: Option<&str>) -> String {
+    let root = match selector {
+        Some(selector) => format!(
+            "document.querySelector({})",
+            serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string())
+        ),
+        None => "document.body".to_string(),
+    };
     format!(
-        "(() => {{ const el = document.querySelector({quoted}); if (!el) throw new Error('no element matches selector'); return el.innerText ?? el.textContent ?? ''; }})()"
+        r#"(() => {{
+  const root = {root};
+  if (!root) throw new Error('no element matches selector');
+  const out = [];
+  const walk = (el) => {{
+    const tag = el.tagName;
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return;
+    if (parseFloat(style.opacity || '1') === 0) return;
+    if (style.display !== 'contents') {{
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+    }}
+    for (const node of el.childNodes) {{
+      if (node.nodeType === Node.TEXT_NODE) {{
+        const text = node.textContent.replace(/\s+/g, ' ').trim();
+        if (text) out.push(text);
+      }} else if (node.nodeType === Node.ELEMENT_NODE) {{
+        walk(node);
+      }}
+    }}
+  }};
+  walk(root);
+  return out.join('\n');
+}})()"#
     )
 }
 
@@ -878,11 +1015,11 @@ pub(crate) fn request_for(
         }
         Action::Back => ("back", json!({})),
         Action::Wait { ms } => ("wait", json!({ "timeout": ms })),
-        Action::Read { selector: None } => ("read", json!({ "timeout": 10000 })),
-        Action::Read {
-            selector: Some(selector),
-        } => ("evaluate", json!({ "script": read_script(selector) })),
-        Action::Eval { script } => ("evaluate", json!({ "script": script })),
+        Action::Read { selector } => (
+            "evaluate",
+            json!({ "script": visible_text_script(selector.as_deref()) }),
+        ),
+        Action::Eval { script } => ("evaluate", json!({ "script": fresh_eval_script(script) })),
         Action::TabNew { url: Some(url) } => ("tab_new", json!({ "url": url })),
         Action::TabNew { url: None } => ("tab_new", json!({})),
         Action::TabList => ("tab_list", json!({})),
@@ -949,6 +1086,7 @@ fn as_text(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::llm::parse_action_list;
+    use crate::observation::first_ref;
     use serde_json::json;
 
     fn action(one: &str) -> Action {
@@ -1034,14 +1172,15 @@ mod tests {
             request("{\"action\":\"wait\",\"ms\":500}"),
             ("wait", json!({"timeout": 500}))
         );
-        assert_eq!(
-            request("{\"action\":\"read\"}"),
-            ("read", json!({"timeout": 10000}))
-        );
-        assert_eq!(
-            request("{\"action\":\"eval\",\"script\":\"1+1\"}"),
-            ("evaluate", json!({"script": "1+1"}))
-        );
+        let (name, params) = request("{\"action\":\"read\"}");
+        assert_eq!(name, "evaluate");
+        let script = params["script"].as_str().unwrap();
+        assert!(script.contains("document.body"), "{script}");
+        assert!(script.contains("getComputedStyle"), "{script}");
+        assert!(script.contains("getBoundingClientRect"), "{script}");
+        let (name, params) = request("{\"action\":\"eval\",\"script\":\"1+1\"}");
+        assert_eq!(name, "evaluate");
+        assert_eq!(params["script"], "(function(){ return eval(\"1+1\"); })()");
         assert_eq!(
             request("{\"action\":\"tab_list\"}"),
             ("tab_list", json!({}))
@@ -1064,6 +1203,7 @@ mod tests {
             "the selector must be quoted as JSON: {script}"
         );
         assert!(script.contains("no element matches selector"), "{script}");
+        assert!(script.contains("getComputedStyle"), "{script}");
     }
 
     #[test]
@@ -1132,13 +1272,70 @@ mod tests {
     }
 
     #[test]
+    fn text_observation_requests_compact_noninteractive_snapshots() {
+        assert_eq!(
+            snapshot_params(false, true),
+            json!({"interactive": true, "delta": false})
+        );
+        assert_eq!(
+            snapshot_params(true, false),
+            json!({"interactive": false, "compact": true, "delta": true})
+        );
+        assert_eq!(
+            snapshot_params(true, true),
+            json!({"interactive": false, "compact": true, "delta": false})
+        );
+    }
+
+    #[test]
     fn stale_locator_errors_yield_the_role_and_trimmed_name() {
         let (role, name) =
             parse_stale_locator("Could not locate element with role=checkbox name=CD3-EPSILON   ")
                 .unwrap();
         assert_eq!(role, "checkbox");
         assert_eq!(name, "cd3-epsilon");
+        let (role, name) = parse_stale_locator(
+            "Stale ref for role=generic name= cannot be recovered: the snapshot had several matching elements",
+        )
+        .unwrap();
+        assert_eq!(role, "generic");
+        assert_eq!(name, "");
         assert!(parse_stale_locator("Unknown ref: e5").is_none());
+    }
+
+    #[test]
+    fn a_stale_generic_ref_is_recovered_from_its_previous_child_text() {
+        let previous = vec![
+            "- generic".to_string(),
+            "  - generic [ref=e15] clickable [cursor:pointer, onclick]".to_string(),
+            "    - StaticText \"Analysis\"".to_string(),
+        ];
+        let fresh = "- generic [ref=e20] clickable [onclick]\n  - StaticText \"Analysis\"\n- button \"Close\" [ref=e47]";
+        assert_eq!(
+            find_replacement_ref(
+                fresh,
+                &previous,
+                "@e15",
+                "Stale ref for role=generic name= cannot be recovered: the snapshot had several matching elements"
+            )
+            .as_deref(),
+            Some("e20")
+        );
+    }
+
+    #[test]
+    fn a_named_stale_ref_is_recovered_from_a_fresh_snapshot() {
+        let fresh = "- checkbox \"CD3E  \" [checked=false, ref=e187]";
+        assert_eq!(
+            find_replacement_ref(
+                fresh,
+                &[],
+                "@e10",
+                "Could not locate element with role=checkbox name=CD3E"
+            )
+            .as_deref(),
+            Some("e187")
+        );
     }
 
     #[test]
