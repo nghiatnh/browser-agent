@@ -150,7 +150,7 @@ impl Observation {
             TreeDelta::Full(lines) => {
                 out.push_str(&format!("DOM ({} lines):\n", lines.len()));
                 for line in lines {
-                    out.push_str(line);
+                    out.push_str(&compact_tree_line(line));
                     out.push('\n');
                 }
             }
@@ -229,20 +229,93 @@ fn render_changes(out: &mut String, step: &str, removed: &[String], added: &[Str
     if !removed.is_empty() {
         out.push_str("removed:\n");
         for line in removed {
-            out.push_str(line);
+            out.push_str(&compact_tree_line(line));
             out.push('\n');
         }
     }
     if !added.is_empty() {
         out.push_str("added:\n");
         for line in added {
-            out.push_str(line);
+            out.push_str(&compact_tree_line(line));
             out.push('\n');
         }
     }
     out.push_str(&format!(
         "All other lines are exactly as in {step}; their refs are still valid.\n"
     ));
+}
+
+/// Shorten daemon tree lines for the model without losing refs or meaning:
+/// generic roles lose their redundant role word, and the noisy
+/// `clickable [cursor:pointer, onclick]` suffix becomes a single `click`.
+fn compact_tree_line(line: &str) -> String {
+    let mut text = line.to_string();
+    let mut clickable = false;
+    for suffix in [
+        " clickable [cursor:pointer, onclick]",
+        " clickable [onclick]",
+        " clickable [cursor:pointer]",
+        " clickable",
+        " [cursor:pointer, onclick]",
+        " [onclick]",
+        " [cursor:pointer]",
+    ] {
+        if text.ends_with(suffix) {
+            let new_len = text.len() - suffix.len();
+            text.truncate(new_len);
+            clickable = true;
+            break;
+        }
+    }
+    if let Some(pos) = text.find("- generic") {
+        let after = pos + "- generic".len();
+        if after == text.len() || text[after..].starts_with(' ') {
+            text.replace_range(pos..after, "-");
+        }
+    }
+    while text.ends_with("- ") {
+        text.truncate(text.len() - 2);
+    }
+    // `[ref=e12]` or `[expanded=false, ref=e12]` becomes `@e12 [expanded=false]`.
+    let mut search = 0;
+    while let Some(open_rel) = text[search..].find('[') {
+        let open = search + open_rel;
+        let Some(close_rel) = text[open..].find(']') else {
+            break;
+        };
+        let close = open + close_rel;
+        let inside: Vec<&str> = text[open + 1..close]
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if let Some((ref_at, ref_value)) = inside
+            .iter()
+            .enumerate()
+            .find_map(|(index, part)| part.strip_prefix("ref=").map(|value| (index, value)))
+        {
+            if !ref_value.is_empty() {
+                let rest: Vec<&str> = inside
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != ref_at)
+                    .map(|(_, part)| *part)
+                    .collect();
+                let mut replacement = format!("@{ref_value}");
+                if !rest.is_empty() {
+                    replacement.push_str(&format!(" [{}]", rest.join(", ")));
+                }
+                text.replace_range(open..=close, &replacement);
+                search = open + replacement.len();
+                continue;
+            }
+        }
+        search = close + 1;
+    }
+    if clickable {
+        text.push_str(" click");
+    }
+    text
 }
 
 /// Line-level LCS diff. Returns the removed lines (old order) and added lines
@@ -697,7 +770,7 @@ mod tests {
     fn full_tree_is_rendered_with_its_line_count() {
         let text = obs_with(TreeDelta::Full(prev_fixture()), prev_fixture()).render_for_prompt(None);
         assert!(text.contains("DOM (2 lines)"), "{text}");
-        assert!(text.contains("- link \"B\" [ref=e2]"), "{text}");
+        assert!(text.contains("- link \"B\" @e2"), "{text}");
     }
 
     #[test]
@@ -716,8 +789,8 @@ mod tests {
         obs.removed = vec!["- link \"B\" [ref=e2]".to_string()];
         let text = obs.render_for_prompt(Some(3));
         assert!(text.contains("DOM CHANGE since step 3"), "{text}");
-        assert!(text.contains("removed:\n- link \"B\" [ref=e2]"), "{text}");
-        assert!(text.contains("added:\n- link \"C\" [ref=e3]"), "{text}");
+        assert!(text.contains("removed:\n- link \"B\" @e2"), "{text}");
+        assert!(text.contains("added:\n- link \"C\" @e3"), "{text}");
         assert!(!text.contains("line 1"), "no line numbers: {text}");
         assert!(text.contains("still valid"), "{text}");
     }
@@ -733,7 +806,7 @@ mod tests {
         .unwrap();
         assert_eq!(obs.removed, vec!["- link \"B\" [ref=e2]".to_string()]);
         let text = obs.render_for_prompt(Some(1));
-        assert!(text.contains("- link \"B\" [ref=e2]"), "the model must see what vanished: {text}");
+        assert!(text.contains("- link \"B\" @e2"), "the model must see what vanished: {text}");
     }
 
     #[test]
@@ -789,8 +862,8 @@ mod tests {
         assert!(matches!(obs.delta, TreeDelta::Diff { .. }), "{:?}", obs.delta);
         let text = obs.render_for_prompt(Some(2));
         assert!(text.contains("DOM CHANGE since step 2"), "{text}");
-        assert!(text.contains("- link \"B\" [ref=e2]"), "{text}");
-        assert!(text.contains("- link \"B2\" [ref=e4]"), "{text}");
+        assert!(text.contains("- link \"B\" @e2"), "{text}");
+        assert!(text.contains("- link \"B2\" @e4"), "{text}");
         assert!(!text.contains("- link \"A\""), "unchanged lines stay out: {text}");
     }
 
@@ -822,6 +895,32 @@ mod tests {
         .unwrap();
         obs.refine_full_with_previous(&prev);
         assert!(matches!(obs.delta, TreeDelta::Full(_)), "{:?}", obs.delta);
+    }
+
+    #[test]
+    fn compact_tree_line_drops_noise_but_keeps_refs_and_clickability() {
+        assert_eq!(
+            compact_tree_line(
+                "  - generic \"Analysis\" [ref=e43] hint=\"id:analysis\" clickable [cursor:pointer, onclick]"
+            ),
+            "  - \"Analysis\" @e43 hint=\"id:analysis\" click"
+        );
+        assert_eq!(
+            compact_tree_line("  - generic [ref=e55] clickable [cursor:pointer, onclick]"),
+            "  - @e55 click"
+        );
+        assert_eq!(
+            compact_tree_line("- main \"Root\" [ref=e1] clickable [onclick]"),
+            "- main \"Root\" @e1 click"
+        );
+        assert_eq!(
+            compact_tree_line("  - button \"Go\" @e6]"),
+            "  - button \"Go\" @e6]"
+        );
+        assert_eq!(
+            compact_tree_line("    - combobox @e63 [expanded=false] hint=\"id:rc_select_1\""),
+            "    - combobox @e63 [expanded=false] hint=\"id:rc_select_1\""
+        );
     }
 
     #[test]

@@ -387,6 +387,13 @@ pub fn validate_actions(
             Action::Eval { script } if script.trim().is_empty() => {
                 problems.push("eval needs a script".to_string());
             }
+            Action::Read {
+                selector: Some(selector),
+            } if selector.trim().starts_with('@') => problems.push(
+                "read selector must be CSS, not a ref; use read without selector for the page text, \
+                 or eval with a CSS selector"
+                    .to_string(),
+            ),
             Action::Look { question } if question.trim().is_empty() => {
                 problems.push("look needs a question about the screenshot".to_string());
             }
@@ -649,6 +656,16 @@ mod tests {
             let problems = validate_actions(&actions, &refs(&[]), &refs(&[]));
             assert!(!problems.is_empty(), "{one} must be rejected");
         }
+    }
+
+    #[test]
+    fn rejects_a_ref_used_as_a_read_selector() {
+        let actions = parse_action_list(
+            "{\"actions\":[{\"action\":\"read\",\"selector\":\"@e3\"}]}",
+        )
+        .unwrap();
+        let problems = validate_actions(&actions, &refs(&["e3"]), &refs(&[]));
+        assert!(problems[0].contains("CSS"), "{problems:?}");
     }
 
     #[test]

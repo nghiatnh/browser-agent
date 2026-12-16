@@ -17,7 +17,7 @@ const HISTORY_CHARS: usize = 180_000;
 /// Soft cap: past this many characters the history is reset to the pinned
 /// messages plus a fresh full page dump and the latest action results. This
 /// keeps long runs from paying for the same page tree over and over.
-const HISTORY_SOFT_CHARS: usize = 30_000;
+const HISTORY_SOFT_CHARS: usize = 20_000;
 /// Action results kept across a history reset.
 const CARRY_NOTES_CHARS: usize = 3_000;
 /// Messages that are never trimmed: the system prompt and the task.
@@ -35,9 +35,6 @@ pub struct Outcome {
     /// full.
     pub tab_changed: bool,
     pub failed: bool,
-    /// The failure already explains itself in text (e.g. a wait timeout); a
-    /// screenshot would only cost time and vision tokens.
-    pub skip_look: bool,
 }
 
 impl Outcome {
@@ -58,14 +55,20 @@ impl Outcome {
                 url_changed,
                 tab_changed,
                 failed: false,
-                skip_look: false,
             };
         }
         let error = reply.error_text();
         let code = reply.code.as_deref().unwrap_or_default();
         let lower = error.to_lowercase();
+        let mut detail = format!("{action} failed: {error}");
+        if lower.contains("covered by") {
+            detail.push_str(
+                " (a dialog, tour or tooltip blocks this element; dismiss it first by clicking \
+                 its Close, Skip, OK or Got it button from the tree, then retry)",
+            );
+        }
         Self {
-            detail: format!("{action} failed: {error}"),
+            detail,
             url_changed: false,
             // `tab_gone` and a stale ref both mean the cached tree describes a
             // page that is no longer there.
@@ -74,7 +77,6 @@ impl Outcome {
                 || lower.contains("no longer loaded")
                 || lower.contains("stale"),
             failed: true,
-            skip_look: false,
         }
     }
 }
@@ -214,19 +216,8 @@ pub async fn run_agent(
                         changed = true;
                     }
                     if outcome.failed {
-                        if !outcome.skip_look && driver.look_ready() && needs_visual_check(&outcome.detail) {
-                            // Only ask the eyes when the text gives no clue; most
-                            // failures (covered, stale ref, timeout) are clear.
-                            match driver
-                                .look("An action just failed. Describe what the page shows now, especially any error, dialog or overlay.")
-                                .await
-                            {
-                                Ok(text) => results.push(format!("look -> {text}")),
-                                Err(err) => {
-                                    results.push(format!("look failed: {err:#}"));
-                                }
-                            }
-                        }
+                        // The next observation shows the page; an automatic
+                        // screenshot would only add latency and vision tokens.
                         debug!(step, "batch stopped early");
                         break;
                     }
@@ -239,28 +230,6 @@ pub async fn run_agent(
         "hit the step limit (--max-steps {}) without a finish action",
         cfg.max_steps
     )
-}
-
-/// Failures whose text already says what happened do not need a screenshot.
-/// Only an unexplained failure is worth a vision call.
-fn needs_visual_check(detail: &str) -> bool {
-    let lower = detail.to_lowercase();
-    ![
-        "covered by",
-        "not in the current snapshot",
-        "outside",
-        "not visible",
-        "stale",
-        "no longer loaded",
-        "timed out",
-        "timeout",
-        "wait_for",
-        "unknown ref",
-        "cannot find",
-        "no element",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
 }
 
 fn messages_chars(messages: &[Value]) -> usize {
@@ -549,7 +518,6 @@ mod tests {
                 url_changed: name == "navigate",
                 tab_changed: false,
                 failed: false,
-                skip_look: false,
             })
         }
 
@@ -645,9 +613,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unexplained_failure_takes_one_look_at_the_page() {
+    async fn a_failed_action_does_not_pay_for_an_automatic_look() {
         let server = ChatServer::start(vec![
-            reply(&format!("{},{}", click("@e1"), click("@e2"))),
+            reply(&click("@e1")),
             finish("done"),
         ])
         .await;
@@ -655,27 +623,10 @@ mod tests {
         run_agent(cfg(2), &mut driver.clone(), brain(&server))
             .await
             .unwrap();
-        assert_eq!(
-            driver.looks().len(),
-            1,
-            "a failed action gets exactly one look, not one per retry"
+        assert!(
+            driver.looks().is_empty(),
+            "the next observation shows the page; only an explicit look should ask the eyes"
         );
-        let second = server.request(1).unwrap().to_string();
-        assert!(second.contains("a blue button"), "the look must reach the model: {second}");
-    }
-
-    #[tokio::test]
-    async fn a_clear_failure_does_not_pay_for_a_look() {
-        let server = ChatServer::start(vec![
-            reply(&click("@e1")),
-            finish("done"),
-        ])
-        .await;
-        let driver = FakeDriver::new().fail_on("click", "element is covered by an overlay");
-        run_agent(cfg(2), &mut driver.clone(), brain(&server))
-            .await
-            .unwrap();
-        assert!(driver.looks().is_empty(), "the text already explains the failure");
     }
 
     #[tokio::test]

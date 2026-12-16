@@ -23,7 +23,7 @@ Actions, one object each:
 - {"action":"wait_for","selector":"#results .row"}   until CSS selector is visible (optional "state":"visible"|"hidden"|"attached"|"detached"; CSS, not a ref)
 - {"action":"wait_for","url":"*tab=analysis*"}   until URL matches glob
 - {"action":"wait_for","script":"document.querySelectorAll('.dot').length > 0"}   until JS expression is truthy
-- {"action":"read"} / {"action":"read","selector":"main"}   text of the page or one element
+- {"action":"read"} / {"action":"read","selector":"main"}   text of the page or one CSS-selected element (selector is CSS, not a ref)
 - {"action":"eval","script":"document.title"}   read-only script when the tree or read is not enough
 - {"action":"tab_new","url":"https://..."}, {"action":"tab_list"}, {"action":"tab_switch","tab_id":"t2"}, {"action":"tab_close","tab_id":"t2"}
 "##
@@ -44,7 +44,7 @@ Actions, one object each:
 const LOOK_TAIL: &str = r#"- {"action":"finish","final_answer":"..."}   end with the answer
 
 Page dump:
-- An accessibility tree, one element per line, each with a ref like [ref=e12]. Use refs to click or fill.
+- An accessibility tree, one element per line, each with a ref like @e12. Use refs to click or fill. Generic clickable elements appear as - "Name" @e12 click; click means clickable.
 - Later steps show only changes: "unchanged since step N" keeps every ref still valid; "DOM CHANGE since step N" lists removed and added lines, and all unmentioned lines and refs are unchanged.
 - Ask {"action":"snapshot","full":true} when unsure; old refs are gone after a real page change.
 

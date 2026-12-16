@@ -305,7 +305,6 @@ impl BrowserDriver {
                 return Ok(Outcome {
                     detail: format!("wait_for({label}) failed: {error}"),
                     failed: true,
-                    skip_look: true,
                     ..Outcome::default()
                 });
             }
@@ -325,7 +324,6 @@ impl BrowserDriver {
                 return Ok(Outcome {
                     detail: format!("wait_for({label}) failed: {error}"),
                     failed: true,
-                    skip_look: true,
                     ..Outcome::default()
                 });
             }
@@ -334,7 +332,6 @@ impl BrowserDriver {
                     "wait_for({label}) timed out after {timeout}ms; the condition did not become true"
                 ),
                 failed: true,
-                skip_look: true,
                 ..Outcome::default()
             });
         }
@@ -361,7 +358,6 @@ impl BrowserDriver {
             Ok(Outcome {
                 detail,
                 failed: true,
-                skip_look: true,
                 ..Outcome::default()
             })
         }
@@ -488,9 +484,9 @@ impl Driver for BrowserDriver {
             .await
             .with_context(|| format!("daemon request `{name}`"))?;
         let mut outcome = if reply.success {
-            success_outcome(name, action, reply.data())
+            success_outcome(action.name(), action, reply.data())
         } else {
-            Outcome::from_reply(name, reply)
+            Outcome::from_reply(action.name(), reply)
         };
 
         // The daemon's `type` has no enter flag, so submitting is a second
@@ -664,7 +660,7 @@ fn scroll(delta_y: f64) -> (&'static str, u64) {
 fn read_script(selector: &str) -> String {
     let quoted = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        "(() => {{ const el = document.querySelector({quoted}); return el ? (el.innerText ?? el.textContent ?? '') : ''; }})()"
+        "(() => {{ const el = document.querySelector({quoted}); if (!el) throw new Error('no element matches selector'); return el.innerText ?? el.textContent ?? ''; }})()"
     )
 }
 
@@ -750,6 +746,7 @@ fn success_outcome(action_name: &str, action: &Action, data: &Value) -> Outcome 
             payload.chars().count(),
             truncate(&payload, READ_CHARS)
         ),
+        Action::Read { .. } => format!("{action_name} ok, 0 chars of text"),
         Action::Eval { .. } => format!("{action_name} -> {}", truncate(&payload, EVAL_CHARS)),
         _ => format!("{action_name} ok"),
     };
@@ -758,7 +755,6 @@ fn success_outcome(action_name: &str, action: &Action, data: &Value) -> Outcome 
         url_changed,
         tab_changed,
         failed: false,
-        skip_look: false,
     }
 }
 
@@ -859,6 +855,7 @@ mod tests {
         let script = params["script"].as_str().unwrap();
         assert!(script.contains("querySelector"), "{script}");
         assert!(script.contains("\"main > p\""), "the selector must be quoted as JSON: {script}");
+        assert!(script.contains("no element matches selector"), "{script}");
     }
 
     #[test]
