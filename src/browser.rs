@@ -8,10 +8,10 @@ use tracing::{debug, info, warn};
 
 use crate::agent::{Driver, Outcome};
 use crate::config::Config;
-use crate::daemon::DaemonClient;
+use crate::daemon::{DaemonClient, DaemonReply};
 use crate::eyes::Eyes;
 use crate::llm::Action;
-use crate::observation::{Observation, TabInfo};
+use crate::observation::{first_ref, Observation, TabInfo};
 
 /// What `read` puts into one prompt before the rest is cut off.
 const READ_CHARS: usize = 8000;
@@ -362,6 +362,61 @@ impl BrowserDriver {
             })
         }
     }
+
+    /// The daemon sometimes cannot recover a replaced element by its stored
+    /// role and name (for example a popup or a combobox re-rendered between
+    /// snapshot and click). Take one fresh non-delta snapshot, find the unique
+    /// element with that role and name, and retry the same request once.
+    async fn retry_stale_locator(
+        &mut self,
+        name: &str,
+        params: &Value,
+        reply: &DaemonReply,
+    ) -> Option<DaemonReply> {
+        if !matches!(name, "click" | "fill" | "type" | "select") {
+            return None;
+        }
+        let old_selector = params.get("selector").and_then(Value::as_str)?;
+        if !old_selector.starts_with('@') {
+            return None;
+        }
+        let (role, target_name) = parse_stale_locator(&reply.error_text())?;
+        let fresh = self.call("snapshot", json!({ "interactive": true })).await.ok()?;
+        if !fresh.success {
+            return None;
+        }
+        let tree = full_snapshot_tree(fresh.data())?;
+        let matching: Vec<String> = tree
+            .lines()
+            .filter_map(|line| {
+                let (line_role, line_name) = line_role_and_name(line)?;
+                if line_role.eq_ignore_ascii_case(&role)
+                    && normalize_target_name(&line_name) == target_name
+                {
+                    first_ref(line)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let unique: Vec<&String> = matching.iter().collect::<std::collections::HashSet<_>>().into_iter().collect();
+        let new_ref = match unique.as_slice() {
+            [one] => (*one).clone(),
+            _ => return None,
+        };
+        let mut retry = params.clone();
+        retry["selector"] = json!(format!("@{new_ref}"));
+        info!(
+            action = name,
+            old = old_selector,
+            new_ref = %new_ref,
+            role = %role,
+            name = %target_name,
+            "retrying with refreshed ref"
+        );
+        let retried = self.call(name, retry).await.ok()?;
+        retried.success.then_some(retried)
+    }
 }
 
 fn short_label(text: &str) -> String {
@@ -480,14 +535,29 @@ impl Driver for BrowserDriver {
             });
         };
         let reply = self
-            .call(name, params)
+            .call(name, params.clone())
             .await
             .with_context(|| format!("daemon request `{name}`"))?;
+        let reply = if reply.success {
+            reply
+        } else {
+            match self.retry_stale_locator(name, &params, &reply).await {
+                Some(retried) => retried,
+                None => reply,
+            }
+        };
         let mut outcome = if reply.success {
             success_outcome(action.name(), action, reply.data())
         } else {
             Outcome::from_reply(action.name(), reply)
         };
+        if outcome.failed
+            && matches!(action, Action::Read { selector: Some(_) })
+            && outcome.detail.contains("no element matches selector")
+        {
+            outcome.detail = "read failed: no element matches selector; omit selector to read the whole page text"
+                .to_string();
+        }
 
         // The daemon's `type` has no enter flag, so submitting is a second
         // request; the model asked for one action, and gets one result.
@@ -605,6 +675,65 @@ fn action_hint(action: &Action) -> &'static str {
         Action::Look { .. } => "look",
         Action::Finish { .. } => "finish",
         _ => "this action",
+    }
+}
+
+/// Parse the daemon error raised when its stale-ref fallback cannot find a
+/// replacement: `Could not locate element with role=button name=Close`.
+fn parse_stale_locator(error: &str) -> Option<(String, String)> {
+    let (_, rest) = error.split_once("Could not locate element with role=")?;
+    let (role, rest) = rest.split_once(" name=")?;
+    let role = role.trim();
+    let name = normalize_target_name(rest);
+    if role.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((role.to_string(), name))
+}
+
+/// Role and accessible name from one daemon tree line, before compaction.
+fn line_role_and_name(line: &str) -> Option<(&str, String)> {
+    let body = line.trim_start().strip_prefix("- ")?;
+    let role_end = body
+        .find(|ch: char| ch.is_whitespace() || ch == '"')
+        .unwrap_or(body.len());
+    let role = &body[..role_end];
+    let rest = body[role_end..].trim_start();
+    let name = if let Some(quoted) = rest.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in quoted.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        String::new()
+    };
+    Some((role, name))
+}
+
+fn normalize_target_name(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn full_snapshot_tree(data: &Value) -> Option<String> {
+    let snapshot = data.get("snapshot")?;
+    match snapshot {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(map) => map.get("tree").and_then(Value::as_str).map(str::to_string),
+        _ => None,
     }
 }
 
@@ -910,6 +1039,41 @@ mod tests {
             &json!({"result": "Example Domain"}),
         );
         assert!(outcome.detail.contains("Example Domain"), "{}", outcome.detail);
+    }
+
+    #[test]
+    fn stale_locator_errors_yield_the_role_and_trimmed_name() {
+        let (role, name) = parse_stale_locator(
+            "Could not locate element with role=checkbox name=CD3-EPSILON   ",
+        )
+        .unwrap();
+        assert_eq!(role, "checkbox");
+        assert_eq!(name, "cd3-epsilon");
+        assert!(parse_stale_locator("Unknown ref: e5").is_none());
+    }
+
+    #[test]
+    fn a_fresh_snapshot_line_matches_its_role_and_name() {
+        let lines = [
+            "- button \"Close\" [ref=e47]",
+            "- checkbox \"CD3E  \" [checked=false, ref=e187]",
+            "- generic \"Studies\" [ref=e13] clickable [onclick]",
+        ];
+        let parsed: Vec<_> = lines
+            .iter()
+            .filter_map(|line| {
+                let (role, name) = line_role_and_name(line)?;
+                Some((role.to_string(), normalize_target_name(&name), first_ref(line)))
+            })
+            .collect();
+        assert_eq!(
+            parsed[0],
+            ("button".to_string(), "close".to_string(), Some("e47".to_string()))
+        );
+        assert_eq!(
+            parsed[1],
+            ("checkbox".to_string(), "cd3e".to_string(), Some("e187".to_string()))
+        );
     }
 
     #[test]
