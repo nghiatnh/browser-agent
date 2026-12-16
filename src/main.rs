@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use browser_agent::agent::run_agent;
 use browser_agent::browser::BrowserDriver;
-use browser_agent::config::{effective_env, Cli, Config};
+use browser_agent::config::{effective_env, resolve_mcp_config, Cli, Config, McpCli};
 use browser_agent::daemon::{socket_dir, SessionLock};
 use browser_agent::llm::LlmClient;
 use clap::Parser;
@@ -20,6 +20,20 @@ async fn main() {
 }
 
 async fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("mcp") {
+        let cli = McpCli::parse_from(
+            std::iter::once("browser-agent mcp".to_string()).chain(args.into_iter().skip(2)),
+        );
+        let env = effective_env();
+        let log_file = cli.log_file.clone();
+        init_tracing(log_file.as_deref())?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cfg = resolve_mcp_config(cli, &env, &cwd)?;
+        let socket_dir = socket_dir(&env);
+        return browser_agent::mcp::serve_stdin(cfg, socket_dir).await;
+    }
+
     let cli = Cli::parse();
     let env = effective_env();
     let log_file = cli.log_file.clone();

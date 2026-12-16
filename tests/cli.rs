@@ -70,3 +70,62 @@ fn help_documents_the_flags_without_touching_stdout_contract() {
         assert!(help.contains(flag), "`{flag}` missing from --help: {help}");
     }
 }
+
+#[test]
+fn mcp_handshake_and_tools_list_need_no_api_key_or_daemon() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let browser_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bin/agent-browser");
+    let mut child = bin()
+        .arg("mcp")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env("BG_BINARY", &browser_bin)
+        .env("AGENT_BROWSER_SOCKET_DIR", dir.path())
+        .env_remove("DEEPSEEK_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("bad line `{line}`: {err}")))
+        .collect();
+    assert_eq!(lines.len(), 2, "stdout: {stdout}");
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "browser-agent");
+    assert_eq!(lines[1]["id"], 2);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 18);
+}
